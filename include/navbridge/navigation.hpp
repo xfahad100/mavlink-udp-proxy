@@ -17,7 +17,19 @@ struct AlignmentLimits {
     double tracking_tau_s = 5, tracking_position_rate = 0.05;
     double tracking_yaw_rate = 0.25 * pi / 180;
     double tracking_position_bound = 2, tracking_yaw_bound = 10 * pi / 180;
+    // Horizontal VINS-vs-EKF velocity agreement. 0.5 m/s was hard-coded; both are now settings.
+    // velocity_error stops publication at handover (source 1); tracking_velocity_bound only
+    // freezes the slow GPS alignment tracking.
+    double velocity_error = 0.5, tracking_velocity_bound = 0.5;
+    // GPS-frame (source 1) calibration may run while armed. Indoor initialization never does.
+    bool calibrate_armed = true;
     int min_samples = 40, min_quality = 50;
+};
+// Why the last handover check failed, in numbers (valid when reason starts with
+// "GPS/VINS handover discrepancy"). Used to build the short text for the pilot.
+struct HandoverDetail {
+    double yaw_deg = 0, position_m = 0, velocity_mps = 0;
+    bool yaw_bad = false, position_bad = false, velocity_bad = false;
 };
 struct Reference {
     Quat q{{1, 0, 0, 0}};
@@ -51,6 +63,7 @@ class Navigation {
     uint64_t alignment_losses = 0;
     std::string last_alignment_loss;
     std::string reason = "not aligned";
+    HandoverDetail handover;
     double alignment_yaw = 0, alignment_std = 0;
     void invalidate(const std::string &why) {
         if (aligned || collecting) {
@@ -65,8 +78,9 @@ class Navigation {
         reason = why;
     }
     bool request_calibration(const Reference &r) {
-        if (!r.valid || !r.disarmed || !r.source1 || !r.gps_ready) {
-            reason = "calibration requires disarmed GPS source 1 and healthy reference";
+        if (!r.valid || (!r.disarmed && !limits.calibrate_armed) || !r.source1 || !r.gps_ready) {
+            reason = limits.calibrate_armed ? "calibration requires GPS source 1 and healthy reference"
+                                            : "calibration requires disarmed GPS source 1 and healthy reference";
             return false;
         }
         // A request is not a new output frame. Only the accepted transform
@@ -92,7 +106,11 @@ class Navigation {
         if (!collecting)
             return false;
         const bool indoor = frame == AlignmentFrame::Indoor;
-        if (!r.disarmed || (indoor ? (!r.source2 || !r.origin_ready || !r.indoor_allowed) : !r.source1)) {
+        // Indoor initialization stays disarmed-only. GPS calibration may continue while armed
+        // (calibrate_armed) but is cancelled the moment source 1 is no longer selected, so a frame
+        // is never created or replaced while ExternalNav (source 2) is the active source.
+        if (indoor ? (!r.disarmed || !r.source2 || !r.origin_ready || !r.indoor_allowed)
+                   : ((!r.disarmed && !limits.calibrate_armed) || !r.source1)) {
             invalidate("initialization cancelled: source/arming/origin changed");
             return false;
         }
@@ -208,7 +226,7 @@ class Navigation {
         const double distance = horizontal_norm(dp);
         if (std::abs(dy) > limits.tracking_yaw_bound ||
             distance > limits.tracking_position_bound ||
-            horizontal_norm(sub(rotate(before.q, before.v), r.v)) > 0.5)
+            horizontal_norm(sub(rotate(before.q, before.v), r.v)) > limits.tracking_velocity_bound)
             return false;
         const double gain = -std::expm1(-dt / limits.tracking_tau_s);
         const double yaw_step = std::max(-limits.tracking_yaw_rate * dt,
@@ -289,10 +307,14 @@ class Navigation {
             const double yaw_error = wrap(yaw(out.q) - yaw(r.q));
             const Vec dp = sub(out.p, r.p);
             const Vec dv = sub(rotate(out.q, out.v), r.v);
-            if (std::abs(yaw_error) > limits.attitude_error ||
-                horizontal_norm(dp) > limits.position_error || horizontal_norm(dv) > 0.5) {
+            const bool yaw_bad = std::abs(yaw_error) > limits.attitude_error,
+                       position_bad = horizontal_norm(dp) > limits.position_error,
+                       velocity_bad = horizontal_norm(dv) > limits.velocity_error;
+            if (yaw_bad || position_bad || velocity_bad) {
                 ready = false;
                 ready_since = -1;
+                handover = {std::abs(yaw_error) * 180 / pi, horizontal_norm(dp), horizontal_norm(dv),
+                            yaw_bad, position_bad, velocity_bad};
                 reason = "GPS/VINS handover discrepancy: attitude_deg=" +
                          std::to_string(attitude_error * 180 / pi) +
                          " yaw_error_deg=" + std::to_string(yaw_error * 180 / pi) +
@@ -302,7 +324,7 @@ class Navigation {
                          " dN=" + std::to_string(dp[0]) + " dE=" + std::to_string(dp[1]) +
                          " dD=" + std::to_string(dp[2]) +
                          " horizontal_velocity_mps=" + std::to_string(horizontal_norm(dv)) +
-                         " limit=0.500000" +
+                         " limit=" + std::to_string(limits.velocity_error) +
                          " dVN=" + std::to_string(dv[0]) + " dVE=" + std::to_string(dv[1]) +
                          " dVD=" + std::to_string(dv[2]);
                 return false;

@@ -7,6 +7,7 @@
 #include "navbridge/session_log.hpp"
 #include "navbridge/uart.hpp"
 #include "navbridge/keepalive.hpp"
+#include "navbridge/statustext.hpp"
 #include <csignal>
 #include <cstdio>
 #include <fstream>
@@ -97,14 +98,20 @@ int main(int argc, char **argv) {
         nav.limits.attitude_error =
             c.number("handover_yaw_error_deg", legacy_heading_limit, 0.5, 15) * pi / 180;
         nav.limits.position_error = c.number("handover_position_error_m", 0.5, 0.05, 2);
+        nav.limits.velocity_error = c.number("handover_velocity_error_mps", 0.5, 0.1, 3);
+        nav.limits.calibrate_armed = c.boolean("calibrate_while_armed", true);
         nav.limits.track_gps = c.boolean("gps_alignment_tracking", true);
         nav.limits.tracking_tau_s = c.number("gps_alignment_tau_s", 5, 1, 30);
         nav.limits.tracking_position_rate = c.number("gps_alignment_position_rate_mps", 0.05, 0.01, 0.2);
         nav.limits.tracking_yaw_rate = c.number("gps_alignment_yaw_rate_degps", 0.25, 0.05, 1) * pi / 180;
         nav.limits.tracking_position_bound = c.number("gps_alignment_position_bound_m", 2, 0.5, 3);
         nav.limits.tracking_yaw_bound = c.number("gps_alignment_yaw_bound_deg", 10, 5, 15) * pi / 180;
+        nav.limits.tracking_velocity_bound = c.number("gps_alignment_velocity_bound_mps", 0.5, 0.1, 3);
         nav.limits.position_spread = c.number("alignment_position_spread_m", 0.15, 0.01, 0.5);
         nav.limits.max_age_s = c.number("max_measurement_age_s", 0.2, 0.05, 0.25);
+        ReadinessAnnouncer announcer;
+        announcer.enabled = c.boolean("statustext_enabled", true);
+        announcer.min_interval_ns = uint64_t(c.number("statustext_min_interval_s", 2, 0.5, 30) * 1e9);
         KeepAlive keepalive;
         keepalive.enabled = c.boolean("keepalive_odometry", true);
         keepalive.interval_ns = uint64_t(c.number("keepalive_interval_s", 0.1, 0.02, 0.2) * 1e9);
@@ -148,11 +155,17 @@ int main(int argc, char **argv) {
         logf(LogLevel::Info, "config",
              "config=%s uart=%s baud=%d extrinsics_verified=%d baseline_verified=%d latency_verified=%d "
              "auto_calibration=%d startup_mode=%d expected_viso_delay_ms=%.0f max_measurement_age_s=%.3f "
-             "readiness_dwell_s=%.2f pose_socket=%s keepalive_odometry=%d keepalive_interval_s=%.3f",
+             "readiness_dwell_s=%.2f pose_socket=%s keepalive_odometry=%d keepalive_interval_s=%.3f "
+             "handover_yaw_error_deg=%.2f handover_position_error_m=%.3f handover_velocity_error_mps=%.3f "
+             "gps_alignment_velocity_bound_mps=%.3f calibrate_while_armed=%d statustext_enabled=%d "
+             "statustext_min_interval_s=%.2f",
              config_path.c_str(), argc > 1 ? argv[1] : "/dev/ttyAMA0", baud, int(verified),
              int(baseline_verified), int(latency_verified), int(auto_calibration), int(startup.mode),
              double(fc.required_params["VISO_DELAY_MS"]), nav.limits.max_age_s, nav.limits.ready_dwell_s,
-             ipc_path.c_str(), int(keepalive.enabled), keepalive.interval_ns * 1e-9);
+             ipc_path.c_str(), int(keepalive.enabled), keepalive.interval_ns * 1e-9,
+             nav.limits.attitude_error * 180 / pi, nav.limits.position_error, nav.limits.velocity_error,
+             nav.limits.tracking_velocity_bound, int(nav.limits.calibrate_armed), int(announcer.enabled),
+             announcer.min_interval_ns * 1e-9);
         Serial serial(argc > 1 ? argv[1] : "/dev/ttyAMA0", baud);
         startup.load_cache();
         ipc = bind_unix(ipc_path);
@@ -280,6 +293,8 @@ int main(int argc, char **argv) {
                         diagnostics.reject("stream_guard", rejection);
                         if (reject_log.changed("guard: " + rejection, now))
                             logf(LogLevel::Warn, "ipc", "VINS packet rejected (stream guard): %s", rejection.c_str());
+                        if (nav.ready)
+                            nav.reason = "VINS stream rejected: " + rejection;
                         nav.ready = false;
                         continue;
                     }
@@ -291,8 +306,9 @@ int main(int argc, char **argv) {
                         std::cout << "calibration request expired\n";
                         logf(LogLevel::Warn, "calibration", "request expired after 30 s without a stationary healthy VINS");
                     }
-                    // Collect a provisional transform on the disarmed bench.
-                    // Publication below still requires every verification flag.
+                    // Collect a provisional transform on the bench or, with calibrate_while_armed,
+                    // while armed on GPS source 1 (never on source 2). The vehicle must be
+                    // stationary either way. Publication below still requires every verification flag.
                     const uint32_t calibration_flags = CameraOK | ImuOK | ClockOK | PoseValid;
                     const bool healthy_stationary_vins =
                         (packet.h.flags & calibration_flags) == calibration_flags &&
@@ -306,7 +322,8 @@ int main(int argc, char **argv) {
                         bool started = false;
                         if (startup.indoor_requested && ref.origin_ready && fc.base_ready(now))
                             started = nav.request_indoor(ref, startup.indoor_heading);
-                        else if (startup.mode != StartupMode::Indoor && ref.valid && ref.disarmed &&
+                        else if (startup.mode != StartupMode::Indoor && ref.valid &&
+                            (ref.disarmed || nav.limits.calibrate_armed) &&
                             ref.source1 && ref.gps_ready && norm(ref.v) <= nav.limits.stationary_speed &&
                             norm(ref.omega) <= nav.limits.stationary_rate)
                             started = nav.request_calibration(ref);
@@ -321,7 +338,7 @@ int main(int argc, char **argv) {
                     const bool was_aligned = nav.aligned;
                     const bool candidate = nav.process(packet.h, packet.pose, now, ref, out);
                     if (!nav.aligned && !nav.collecting && nav.reason == "calibration required") {
-                        if (!ref.disarmed)
+                        if (!ref.disarmed && !(nav.limits.calibrate_armed && !startup.indoor_requested))
                             nav.reason = "initialization waiting for disarmed vehicle";
                         else if (fc.rc < 0 || !fc.rc_ns || now - fc.rc_ns >= 700000000ULL)
                             nav.reason = "initialization waiting for valid RC7 input";
@@ -457,8 +474,20 @@ int main(int argc, char **argv) {
                 if (nav_log.changed(navstate, now))
                     logf(LogLevel::Info, "nav", "%s", navstate);
             }
-            if (!last_pose || now - last_pose > 250000000ULL)
+            if (!last_pose || now - last_pose > 250000000ULL) {
+                if (nav.ready)
+                    nav.reason = "no VINS data for 250 ms";
                 nav.ready = false;
+            }
+            // Tell the pilot about every ready/not-ready change (rate limited; see statustext.hpp).
+            if (announcer.due(nav.ready, now) && fc.live(now)) {
+                const bool state = nav.ready;
+                const std::string text = ReadinessAnnouncer::text(state, nav);
+                serial.send(ReadinessAnnouncer::pack(fc.sysid, state, text));
+                announcer.mark_sent(state, now);
+                logf(state ? LogLevel::Info : LogLevel::Warn, "statustext", "sent to GCS: %s | reason=%s",
+                     text.c_str(), nav.reason.c_str());
+            }
             if (nav.mav_reset != persisted) {
                 reset_file(reset_path, nav.mav_reset);
                 persisted = nav.mav_reset;
@@ -530,6 +559,7 @@ int main(int argc, char **argv) {
                           << " uart_dropped_stale=" << serial.dropped_stale
                           << " uart_dropped_overflow=" << serial.dropped_overflow
                           << " keepalive_tx=" << keepalives << " keepalive=\"" << keepalive_state << "\""
+                          << " statustext_tx=" << announcer.sent
                           << " reason=" << nav.reason
                           << " reject=" << rejection << " params_detail=\"" << parameter_report
                           << "\"";

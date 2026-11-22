@@ -66,7 +66,8 @@ class Harness:
         self.uid2=bytes(range(1,19));self.fc_origin=None;self.ack_origin=True
         self.origin_set_requests=[];self.outbound_types=[]
         self.att_yaw=math.pi/2;self.input_p=(0,0,0);self.input_v=(0,0,0)
-        self.fc_p=(10,20,-3)
+        self.fc_p=(10,20,-3);self.fc_v=(0,0,0)   # EKF position / velocity (NED) reported by the synthetic FC
+        self.statustexts=[]   # (monotonic time, severity, text) of every STATUSTEXT the proxy sent to the FC
         self.input_q=(math.cos(math.pi/12),0,0,math.sin(math.pi/12))
         # messages = REAL navigation ODOMETRY only. Keep-alives (quality -1, never consumed by the EKF) go to
         # keepalives; all_odometry has both, so "no gap of any kind" can be asserted on what ArduPilot's
@@ -86,7 +87,7 @@ class Harness:
         if self.send_attitude:
             self.send(mav.MAVLink_attitude_quaternion_message(boot,math.cos(self.att_yaw/2),0,0,math.sin(self.att_yaw/2),0,0,0))
         if self.send_position:
-            self.send(mav.MAVLink_local_position_ned_message(boot,*self.fc_p,0,0,0))
+            self.send(mav.MAVLink_local_position_ned_message(boot,*self.fc_p,*self.fc_v))
         if self.send_gps:
             self.send(mav.MAVLink_gps_raw_int_message(boot*1000,self.gps_fix,247000000,1210000000,100000,100,100,0,0,20,100000,self.gps_hacc_mm,500,100,0,self.gps_yaw_cd))
         flags=(mav.EKF_ATTITUDE|mav.EKF_VELOCITY_HORIZ|mav.EKF_POS_HORIZ_ABS) if self.send_position else 0
@@ -108,6 +109,8 @@ class Harness:
             self.origin_set_requests.append(m)
             if self.ack_origin and not self.armed and self.fc_origin is None:
                 self.fc_origin=(m.latitude,m.longitude,m.altitude)
+        elif m.get_type()=='STATUSTEXT':
+            self.statustexts.append((time.monotonic(),m.severity,m.text.rstrip('\x00')))
         elif m.get_type()=='ODOMETRY':
             now=time.monotonic();self.all_odometry.append((now,m))
             (self.keepalives if m.quality==-1 else self.messages).append((now,m))
@@ -231,7 +234,8 @@ def test_slow_gps_reference_tracking_then_freeze(tmp_path):
 
 def test_automatic_alignment_waits_and_recovers_without_signals(tmp_path):
     import json
-    h=Harness(tmp_path,auto_calibration=True)
+    # Strict mode (calibrate_while_armed = false): the original "calibrate only while disarmed" policy.
+    h=Harness(tmp_path,auto_calibration=True,extra_config='calibrate_while_armed = false')
     report=tmp_path/'alignment.json'
     try:
         h.armed=True;h.pump(4)
@@ -395,13 +399,13 @@ def test_armed_source2_continuity_and_persistent_failure_evidence(tmp_path):
     assert report['armed_source2_zero_tx_intervals'][-1]['alignment_loss']=='estimator generation changed; reinitialization required'
 
 def test_restart_while_armed_does_not_increment_output_reset_until_new_alignment(tmp_path):
-    first=Harness(tmp_path,auto_calibration=True)
+    first=Harness(tmp_path,auto_calibration=True,extra_config='calibrate_while_armed = false')
     try:
         first.wait_for(lambda:len(first.messages)>5)
         initial=first.messages[-1][1].reset_counter
     finally:first.close()
     record=(tmp_path/'reset').read_bytes()
-    second=Harness(tmp_path,auto_calibration=True)
+    second=Harness(tmp_path,auto_calibration=True,extra_config='calibrate_while_armed = false')
     try:
         second.armed=True;second.pump(4)
         assert not second.messages and (tmp_path/'reset').read_bytes()==record
@@ -538,3 +542,130 @@ def test_session_logs_are_separate_timestamped_files(tmp_path):
         assert started < 1.5, f'keep-alive only active {started:.2f} s after process start'  # short window after a restart
         assert any('session: end' in r for r in rows)                    # SIGTERM shutdown is clean and recorded
     assert texts[0] != texts[1] and len({f.name for f in logs.glob('*/mavlink_udp_*.log')}) == 2
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Pilot readiness messages (STATUSTEXT), configurable velocity gate, calibration while armed.
+# ---------------------------------------------------------------------------------------------------------
+def _calibrated(h):
+    h.pump(4)
+    h.proc.send_signal(signal.SIGUSR1)
+    h.wait_for(lambda:len(h.messages)>5)
+
+def _publishing(h, seconds=1.0):
+    before=len(h.messages);h.pump(seconds)
+    return len(h.messages)-before>seconds*10 and time.monotonic()-h.messages[-1][0]<.3
+
+def test_statustext_reports_each_ready_change_with_reason(tmp_path):
+    h=Harness(tmp_path)
+    try:
+        h.pump(4)
+        assert not h.statustexts,'nothing may be announced before the first ready change'
+        h.proc.send_signal(signal.SIGUSR1)
+        h.wait_for(lambda:any(t=='VINS ready' for _,_,t in h.statustexts),timeout=20)
+        assert [s for _,s,t in h.statustexts if t=='VINS ready']==[mav.MAV_SEVERITY_INFO]
+        assert _publishing(h)
+        known=len(h.statustexts)
+        h.fc_v=(0.7,0,0)   # EKF says 0.7 m/s north while VINS says 0: above the 0.5 m/s default
+        h.wait_for(lambda:len(h.statustexts)>known,timeout=6)
+        _,severity,text=h.statustexts[-1]
+        assert text=='VINS not ready: vel 0.70>0.50 m/s' and severity==mav.MAV_SEVERITY_WARNING,h.statustexts
+        stopped=len(h.messages);h.pump(1.0);assert len(h.messages)==stopped,'publication must stop while not ready'
+        known=len(h.statustexts)
+        h.fc_v=(0,0,0)
+        h.wait_for(lambda:len(h.statustexts)>known,timeout=10)
+        assert h.statustexts[-1][2]=='VINS ready' and h.statustexts[-1][1]==mav.MAV_SEVERITY_INFO
+        assert _publishing(h)
+        times=[t for t,_,_ in h.statustexts]
+        assert all(b-a>=1.8 for a,b in zip(times,times[1:])),'min interval between messages not honoured'
+        assert all(len(t)<=49 and t.isprintable() for _,_,t in h.statustexts)
+        h.log.flush()
+        assert 'statustext_tx=3' in (tmp_path/'proxy.log').read_text()
+    finally:h.close()
+
+def test_statustext_can_be_disabled(tmp_path):
+    h=Harness(tmp_path,extra_config='statustext_enabled = false')
+    try:
+        _calibrated(h)
+        h.fc_v=(0.7,0,0);h.pump(1.5);h.fc_v=(0,0,0);h.pump(4)
+        assert not h.statustexts and 'STATUSTEXT' not in h.outbound_types
+    finally:h.close()
+
+def test_velocity_gate_limit_is_configurable(tmp_path):
+    h=Harness(tmp_path,extra_config='handover_velocity_error_mps = 1.0')
+    try:
+        _calibrated(h)
+        h.fc_v=(0.7,0,0)   # would stop publication at the 0.5 m/s default
+        assert _publishing(h,2.0),'0.7 m/s disagreement must be tolerated with a 1.0 m/s limit'
+        assert not [t for _,_,t in h.statustexts if 'not ready' in t]
+        known=len(h.statustexts)
+        h.fc_v=(1.3,0,0)
+        h.wait_for(lambda:len(h.statustexts)>known,timeout=6)
+        assert h.statustexts[-1][2]=='VINS not ready: vel 1.30>1.00 m/s',h.statustexts
+        stopped=len(h.messages);h.pump(1.0);assert len(h.messages)==stopped
+        h.log.flush()
+        session=''.join(f.read_text() for f in h.log_dir.glob('*/mavlink_udp_*.log'))
+        assert 'handover_velocity_error_mps=1.000' in session and 'calibrate_while_armed=1' in session
+        assert 'limit=1.000000 dVN' in (tmp_path/'proxy.log').read_text()
+    finally:h.close()
+
+def test_velocity_gate_range_is_validated(tmp_path):
+    h=Harness(tmp_path,extra_config='handover_velocity_error_mps = 0.05')
+    try:
+        assert h.proc.wait(timeout=5)!=0
+        h.log.flush()
+        assert 'invalid config number handover_velocity_error_mps' in (tmp_path/'proxy.log').read_text()
+    finally:h.close()
+
+def test_gps_calibration_while_armed_default(tmp_path):
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        h.armed=True   # GPS source 1 (RC7 low), armed, vehicle stationary
+        h.wait_for(lambda:len(h.messages)>5,timeout=25)
+        assert (tmp_path/'alignment.json').exists()
+        first=h.messages[-1][1].reset_counter
+        # An in-flight VINS reset on source 1 is re-calibrated while still armed: exactly one new frame epoch.
+        h.generation+=1;h.pump(.4);stopped=len(h.messages)
+        h.wait_for(lambda:len(h.messages)>stopped+5,timeout=25)
+        assert h.messages[-1][1].reset_counter==(first+1)%256
+        assert json.loads((tmp_path/'alignment.json').read_text())['generation']==1
+    finally:h.close()
+
+def test_armed_calibration_never_runs_on_source2_and_cancels_when_source_changes(tmp_path):
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        h.armed=True;h.rc=1500   # armed on ExternalNav source 2 from the start
+        h.pump(6)
+        assert not h.messages and not (tmp_path/'alignment.json').exists(),'must not create a frame on source 2'
+    finally:h.close()
+    other=tmp_path/'cancel';other.mkdir()
+    h=Harness(other,auto_calibration=True)
+    try:
+        h.armed=True
+        h.wait_for(lambda:'collecting=1' in (other/'proxy.log').read_text(),timeout=20)   # armed collection really started
+        h.pump(.5);assert not (other/'alignment.json').exists()
+        h.rc=1500;h.pump(6)   # source 2 selected mid-collection (the window needs 3 s)
+        assert not h.messages and not (other/'alignment.json').exists(),'collection must be cancelled on source 2'
+        assert 'alignment_loss="initialization cancelled: source/arming/origin changed"' in (other/'proxy.log').read_text()
+    finally:h.close()
+
+def test_armed_calibration_waits_for_a_stationary_vehicle(tmp_path):
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        h.armed=True;h.fc_v=(1.0,0,0)   # armed and moving (EKF velocity 1 m/s)
+        h.pump(6)
+        assert not h.messages and not (tmp_path/'alignment.json').exists(),'must not calibrate while moving'
+        h.fc_v=(0,0,0)
+        h.wait_for(lambda:len(h.messages)>5,timeout=25)
+    finally:h.close()
+
+def test_strict_mode_keeps_disarmed_only_calibration(tmp_path):
+    h=Harness(tmp_path,auto_calibration=True,extra_config='calibrate_while_armed = false')
+    try:
+        h.armed=True;h.pump(6)
+        assert not h.messages and not (tmp_path/'alignment.json').exists()
+        h.log.flush()
+        assert 'initialization waiting for disarmed vehicle' in (tmp_path/'proxy.log').read_text()
+        h.armed=False
+        h.wait_for(lambda:len(h.messages)>5,timeout=25)
+    finally:h.close()

@@ -16,3 +16,5 @@ ${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-point
 ./build-tests/test_keepalive
 ${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Iinclude -I. -Wno-address-of-packed-member tests/test_uart.cpp -o build-tests/test_uart
 ./build-tests/test_uart
+${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -pthread -Iinclude -I. -Wno-address-of-packed-member tests/test_readiness.cpp -o build-tests/test_readiness
+./build-tests/test_readiness

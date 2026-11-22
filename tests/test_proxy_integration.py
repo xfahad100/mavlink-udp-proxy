@@ -669,3 +669,80 @@ def test_strict_mode_keeps_disarmed_only_calibration(tmp_path):
         h.armed=False
         h.wait_for(lambda:len(h.messages)>5,timeout=25)
     finally:h.close()
+
+# ---------------------------------------------------------------------------------------------------------
+# Run-time files must never stop the bridge (reset counter, measurement CSV, alignment report).
+# ---------------------------------------------------------------------------------------------------------
+def _session_log_text(h):
+    return ''.join(p.read_text() for p in h.log_dir.rglob('*.log'))
+
+def test_unwritable_alignment_report_does_not_stop_navigation(tmp_path):
+    (tmp_path/'alignment.json').mkdir()   # cannot be opened as a file
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        h.armed=True   # the in-flight case: armed on GPS source 1
+        h.wait_for(lambda:len(h.messages)>5,timeout=25)
+        assert _publishing(h)
+        assert 'cannot write alignment report' in _session_log_text(h)
+    finally:h.close()
+
+def test_unusable_csv_does_not_stop_navigation(tmp_path):
+    (tmp_path/'poses.csv').mkdir()
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        h.wait_for(lambda:len(h.messages)>5,timeout=25)
+        assert _publishing(h)
+        h.log.flush()
+        assert 'measurement CSV disabled' in (tmp_path/'proxy.log').read_text()
+    finally:h.close()
+
+def test_csv_is_capped_and_rotated(tmp_path):
+    (tmp_path/'poses.csv').write_bytes(b'x'*(1024*1024))   # an earlier run already filled it to the cap
+    h=Harness(tmp_path,auto_calibration=True,extra_config='csv_max_mb = 1')
+    try:
+        h.wait_for(lambda:(tmp_path/'poses.csv.1').exists(),timeout=10)
+        h.wait_for(lambda:len(h.messages)>5,timeout=25)
+        assert (tmp_path/'poses.csv.1').stat().st_size>=1024*1024
+        text=(tmp_path/'poses.csv').read_text()
+        assert text.startswith('host_ns,') and 'x' not in text.splitlines()[1] and len(text.splitlines())>20
+        assert _publishing(h)
+    finally:h.close()
+
+def _held_without_exiting(h, seconds):
+    start=time.monotonic();h.pump(seconds)   # pump() asserts the proxy is still running
+    assert not h.messages, 'navigation ODOMETRY was published although the reset counter is not saved'
+    assert len(h.keepalives)>10
+    first=h.all_odometry[0][0]
+    gap,_=gap_report(h,max(first,start))
+    assert gap<GAP_LIMIT_S, f'keep-alive stopped for {gap*1000:.0f} ms while publication was held'
+
+def test_unreadable_reset_counter_holds_publication_then_recovers(tmp_path):
+    (tmp_path/'reset').mkdir()   # cannot be opened as a file: unreadable at start-up
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        _held_without_exiting(h,9)
+        assert all(m.reset_counter==0 for _,m in h.keepalives)
+        text=_session_log_text(h)
+        assert 'reset counter not saved' in text and 'publication is held' in text
+        (tmp_path/'reset').rmdir()   # the operator fixes the file
+        h.wait_for(lambda:len(h.messages)>5,timeout=10)
+        assert h.messages[-1][1].reset_counter==1   # exactly one new frame epoch
+        assert int.from_bytes((tmp_path/'reset').read_bytes(),'little')==1
+        assert _publishing(h)
+    finally:h.close()
+
+def test_reset_counter_write_failure_holds_publication_then_recovers(tmp_path):
+    import pytest
+    try: os.mknod(tmp_path/'reset',0o600|__import__('stat').S_IFCHR,os.makedev(1,7))   # same device as /dev/full
+    except (PermissionError,OSError): pytest.skip('needs permission to create a device node (run as root)')
+    h=Harness(tmp_path,auto_calibration=True)
+    try:
+        _held_without_exiting(h,9)
+        # The epoch that could not be saved is never announced to the autopilot, not even by a keep-alive.
+        assert all(m.reset_counter==0 for _,m in h.keepalives)
+        assert 'cannot be written (persist reset)' in _session_log_text(h)
+        (tmp_path/'reset').unlink()   # space is back
+        h.wait_for(lambda:len(h.messages)>5,timeout=10)
+        assert h.messages[-1][1].reset_counter==1
+        assert int.from_bytes((tmp_path/'reset').read_bytes(),'little')==1
+    finally:h.close()

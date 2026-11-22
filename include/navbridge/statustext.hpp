@@ -86,6 +86,7 @@ struct ReadinessAnnouncer {
             {"autopilot parameter verification failed", "FC parameter check failed"},
             {"autopilot TIMESYNC unavailable/stale", "no FC TIMESYNC"},
             {"GPS baseline verification required", "GPS baseline not verified"},
+            {"reset counter not saved", "reset counter file not writable"},
             {"initialization cancelled", "calibration cancelled"},
             {"calibration waiting for stationary GPS reference", "calibration needs vehicle still"},
             {"calibration requires disarmed", "needs disarm + source 1 + GPS"},

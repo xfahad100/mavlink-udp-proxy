@@ -8,9 +8,11 @@
 #include "navbridge/uart.hpp"
 #include "navbridge/keepalive.hpp"
 #include "navbridge/statustext.hpp"
+#include "navbridge/runfiles.hpp"
 #include <csignal>
 #include <cstdio>
 #include <fstream>
+#include <cstring>
 #include <iostream>
 #include <poll.h>
 using namespace navbridge;
@@ -20,28 +22,6 @@ static void signal_handler(int s) {
         calibration_requested = 1;
     else
         running = 0;
-}
-static uint8_t reset_file(const std::string &path, int value = -1) {
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0)
-        throw std::runtime_error("reset file " + path);
-    uint32_t n = 0;
-    ssize_t got = read(fd, &n, sizeof(n));
-    if (got != 0 && got != sizeof(n)) {
-        close(fd);
-        throw std::runtime_error("corrupt reset file");
-    }
-    if (value < 0) {
-        close(fd);
-        return uint8_t(n);
-    }
-    n = uint32_t(value);
-    if (lseek(fd, 0, SEEK_SET) < 0 || write(fd, &n, sizeof(n)) != sizeof(n) || fsync(fd)) {
-        close(fd);
-        throw std::runtime_error("persist reset");
-    }
-    close(fd);
-    return uint8_t(n);
 }
 static void covariance(const Pose &p, float out[21]) {
     std::fill(out, out + 21, std::numeric_limits<float>::quiet_NaN());
@@ -133,6 +113,7 @@ int main(int argc, char **argv) {
         ipc_path = c.text("pose_socket", "/tmp/chobits_server");
         const auto reset_path = c.text("reset_counter_file", "/tmp/vnav-proxy-reset");
         const auto csv_path = c.text("csv_log", "/tmp/vnav-proxy.csv");
+        const uint64_t csv_max_bytes = uint64_t(c.number("csv_max_mb", 64, 1, 4096) * 1024 * 1024);
         const auto alignment_path = c.text("alignment_report", "/tmp/vnav-alignment.json");
         const auto log_options = read_log_options(c);
         if (c.boolean("automatic_switching"))
@@ -169,14 +150,25 @@ int main(int argc, char **argv) {
         Serial serial(argc > 1 ? argv[1] : "/dev/ttyAMA0", baud);
         startup.load_cache();
         ipc = bind_unix(ipc_path);
-        nav.mav_reset = reset_file(reset_path);
-        uint8_t persisted = nav.mav_reset;
-        std::ofstream csv(csv_path, std::ios::app);
-        if (!csv)
-            throw std::runtime_error("measurement log");
-        csv << "host_ns,sensor_ns,capture_ns,session,generation,sequence,quality,"
-               "state,raw_px,raw_py,raw_pz,raw_yaw,raw_vx,raw_vy,raw_vz,nav_px,nav_"
-               "py,nav_pz,nav_yaw,body_vx,body_vy,body_vz,published,reason\n";
+        // Files written while running never stop the bridge (see runfiles.hpp). An unusable reset
+        // counter holds publication (keep-alives continue) and is retried once a second; an
+        // unusable CSV or alignment report is reported and navigation carries on.
+        ResetCounter reset_store;
+        reset_store.path = reset_path;
+        if (!reset_store.load(monotonic_ns())) {
+            std::cerr << "reset counter unusable (" << reset_store.error << "); publication held until it can be read\n";
+            logf(LogLevel::Error, "reset-counter", "cannot read %s (%s); publication is held, retrying every second",
+                 reset_path.c_str(), reset_store.error.c_str());
+        }
+        nav.mav_reset = reset_store.persisted;
+        ChangeLog reset_store_log(1.0), csv_log(1.0);
+        CsvLog csv;
+        if (!csv.open(csv_path,
+                      "host_ns,sensor_ns,capture_ns,session,generation,sequence,quality,"
+                      "state,raw_px,raw_py,raw_pz,raw_yaw,raw_vx,raw_vy,raw_vz,nav_px,nav_"
+                      "py,nav_pz,nav_yaw,body_vx,body_vy,body_vz,published,reason\n",
+                      csv_max_bytes, monotonic_ns()))
+            std::cerr << "measurement CSV disabled (" << csv.last_error << " " << csv_path << "); navigation continues\n";
         signal(SIGINT, signal_handler);
         signal(SIGTERM, signal_handler);
         signal(SIGUSR1, signal_handler);
@@ -363,9 +355,14 @@ int main(int argc, char **argv) {
                              (unsigned long long)nav.alignment_losses, nav.last_alignment_loss.c_str());
                     }
                     if (nav.aligned && !was_aligned) {
+                        // Evidence only: a report that cannot be written must not stop navigation.
                         std::ofstream report(alignment_path);
-                        if (!report)
-                            throw std::runtime_error("cannot write alignment report");
+                        if (!report) {
+                            const int open_errno = errno;
+                            std::cerr << "cannot write alignment report " << alignment_path << "; continuing\n";
+                            logf(LogLevel::Error, "align", "cannot write alignment report %s (%s); navigation continues",
+                                 alignment_path.c_str(), std::strerror(open_errno));
+                        }
                         report << "{\n  \"session\": " << packet.h.session
                                << ",\n  \"generation\": " << packet.h.generation
                                << ",\n  \"frame\": \"" << frame_name(nav.frame) << "\""
@@ -380,8 +377,12 @@ int main(int argc, char **argv) {
                         report << "]\n}\n";
                     }
                     const bool indoor = nav.frame == AlignmentFrame::Indoor;
-                    const auto blocker = candidate ? publication_blocker(fc, now, indoor, packet.pose.quality,
+                    auto blocker = candidate ? publication_blocker(fc, now, indoor, packet.pose.quality,
                         verified, baseline_verified, latency_verified) : nav.reason;
+                    // A new frame epoch is saved before its first packet can reach the FC. If it
+                    // cannot be saved, hold publication (do not exit); keep-alives continue.
+                    if (candidate && blocker.empty() && !reset_store.ensure(nav.mav_reset, now))
+                        blocker = "reset counter not saved: " + reset_store.error;
                     if (candidate && blocker.empty()) {
                         float q[4], pcov[21], vcov[21];
                         for (int i = 0; i < 4; ++i)
@@ -394,12 +395,6 @@ int main(int argc, char **argv) {
                             MAV_FRAME_BODY_FRD, out.p[0], out.p[1], out.p[2], q, out.v[0], out.v[1],
                             out.v[2], out.omega[0], out.omega[1], out.omega[2], pcov, vcov,
                             nav.mav_reset, MAV_ESTIMATOR_TYPE_VIO, packet.pose.quality);
-                        // Persist a new frame epoch before its first packet can
-                        // reach the FC. Invalid/status packets never reach this.
-                        if (nav.mav_reset != persisted) {
-                            reset_file(reset_path, nav.mav_reset);
-                            persisted = nav.mav_reset;
-                        }
                         serial.send(m);
                         ++transmitted;
                         last_pose = now;
@@ -425,14 +420,16 @@ int main(int argc, char **argv) {
                              held ? (" (" + std::to_string(held) + " rapid changes held back)").c_str() : "");
                     }
                     const auto &raw = packet.pose;
-                    csv << now << ',' << packet.h.sensor_ns << ',' << packet.h.capture_ns << ','
+                    std::ostringstream row;
+                    row << now << ',' << packet.h.sensor_ns << ',' << packet.h.capture_ns << ','
                         << packet.h.session << ',' << packet.h.generation << ','
                         << packet.h.sequence << ',' << int(raw.quality) << ',' << int(raw.state)
                         << ',' << raw.p[0] << ',' << raw.p[1] << ',' << raw.p[2] << ','
                         << yaw(raw.q) << ',' << raw.v[0] << ',' << raw.v[1] << ',' << raw.v[2]
                         << ',' << out.p[0] << ',' << out.p[1] << ',' << out.p[2] << ','
                         << yaw(out.q) << ',' << out.v[0] << ',' << out.v[1] << ',' << out.v[2]
-                        << ',' << accepted << ',' << nav.reason << '\n';
+                        << ',' << accepted << ',' << nav.reason;
+                    csv.line(row.str());
                 }
             if (keepalive.enabled) {
                 // Quality -1 ODOMETRY refreshes ArduPilot's 300 ms VisOdom health timer but is
@@ -443,7 +440,8 @@ int main(int argc, char **argv) {
                     logf(why_not.empty() ? LogLevel::Info : LogLevel::Warn, "keepalive", "%s", keepalive_state.c_str());
                 if (why_not.empty() && keepalive.due(now, last_odom_tx)) {
                     note_odometry_tx(now);
-                    serial.send(keepalive.pack(fc.sysid, now, nav.mav_reset));
+                    // The counter the FC already knows: an epoch that is not saved yet is never announced.
+                    serial.send(keepalive.pack(fc.sysid, now, reset_store.persisted));
                     ++keepalives;
                 }
             }
@@ -488,9 +486,14 @@ int main(int argc, char **argv) {
                 logf(state ? LogLevel::Info : LogLevel::Warn, "statustext", "sent to GCS: %s | reason=%s",
                      text.c_str(), nav.reason.c_str());
             }
-            if (nav.mav_reset != persisted) {
-                reset_file(reset_path, nav.mav_reset);
-                persisted = nav.mav_reset;
+            reset_store.ensure(nav.mav_reset, now);
+            if (reset_store_log.changed(reset_store.error.empty() ? "ok" : reset_store.error, now)) {
+                if (reset_store.error.empty())
+                    logf(LogLevel::Info, "reset-counter", "saved: %d in %s", int(reset_store.persisted), reset_path.c_str());
+                else
+                    logf(LogLevel::Error, "reset-counter", "%s cannot be %s (%s); publication is held, retrying every second (failures %llu)",
+                         reset_path.c_str(), reset_store.loaded ? "written" : "read", reset_store.error.c_str(),
+                         (unsigned long long)reset_store.failures);
             }
             if (now - last_hb > 1000000000ULL) {
                 last_hb = now;
@@ -527,7 +530,10 @@ int main(int argc, char **argv) {
             if (now - last_status >= 1000000000ULL) {
                 const double dt = last_status ? (now - last_status) * 1e-9 : 1;
                 last_status = now;
-                csv.flush();
+                csv.flush(now);
+                if (csv_log.changed(csv.last_error.empty() ? "ok" : csv.last_error, now) && !csv.last_error.empty())
+                    logf(LogLevel::Warn, "csv", "measurement CSV %s: %s; navigation continues (errors %llu)", csv_path.c_str(),
+                         csv.last_error.c_str(), (unsigned long long)csv.errors);
                 std::string parameter_report;
                 fc.params_ok(&parameter_report);
                 diagnostics.status(now, received, transmitted, fc, nav, startup, serial.errors);
@@ -560,6 +566,8 @@ int main(int argc, char **argv) {
                           << " uart_dropped_overflow=" << serial.dropped_overflow
                           << " keepalive_tx=" << keepalives << " keepalive=\"" << keepalive_state << "\""
                           << " statustext_tx=" << announcer.sent
+                          << " reset_counter_saved=" << reset_store.saved(nav.mav_reset)
+                          << " csv_errors=" << csv.errors
                           << " reason=" << nav.reason
                           << " reject=" << rejection << " params_detail=\"" << parameter_report
                           << "\"";

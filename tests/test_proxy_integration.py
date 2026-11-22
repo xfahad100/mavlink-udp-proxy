@@ -552,6 +552,13 @@ def _calibrated(h):
     h.proc.send_signal(signal.SIGUSR1)
     h.wait_for(lambda:len(h.messages)>5)
 
+def _velocity_text(text, limit, low, high):
+    """'VINS not ready: vel X>limit m/s' with low < X <= high. The proxy compares against the EKF velocity
+    interpolated to the pose capture time, so the first failing sample after a step may lie anywhere on the step."""
+    import re
+    m=re.fullmatch(r'VINS not ready: vel (\d+\.\d\d)>%.2f m/s'%limit,text)
+    return bool(m) and low<float(m.group(1))<=high+.005
+
 def _publishing(h, seconds=1.0):
     before=len(h.messages);h.pump(seconds)
     return len(h.messages)-before>seconds*10 and time.monotonic()-h.messages[-1][0]<.3
@@ -569,7 +576,7 @@ def test_statustext_reports_each_ready_change_with_reason(tmp_path):
         h.fc_v=(0.7,0,0)   # EKF says 0.7 m/s north while VINS says 0: above the 0.5 m/s default
         h.wait_for(lambda:len(h.statustexts)>known,timeout=6)
         _,severity,text=h.statustexts[-1]
-        assert text=='VINS not ready: vel 0.70>0.50 m/s' and severity==mav.MAV_SEVERITY_WARNING,h.statustexts
+        assert _velocity_text(text,0.5,0.5,0.7) and severity==mav.MAV_SEVERITY_WARNING,h.statustexts
         stopped=len(h.messages);h.pump(1.0);assert len(h.messages)==stopped,'publication must stop while not ready'
         known=len(h.statustexts)
         h.fc_v=(0,0,0)
@@ -601,7 +608,7 @@ def test_velocity_gate_limit_is_configurable(tmp_path):
         known=len(h.statustexts)
         h.fc_v=(1.3,0,0)
         h.wait_for(lambda:len(h.statustexts)>known,timeout=6)
-        assert h.statustexts[-1][2]=='VINS not ready: vel 1.30>1.00 m/s',h.statustexts
+        assert _velocity_text(h.statustexts[-1][2],1.0,1.0,1.3),h.statustexts
         stopped=len(h.messages);h.pump(1.0);assert len(h.messages)==stopped
         h.log.flush()
         session=''.join(f.read_text() for f in h.log_dir.glob('*/mavlink_udp_*.log'))

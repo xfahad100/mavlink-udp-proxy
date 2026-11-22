@@ -27,7 +27,7 @@ for source, values in {1:[3,1,3,3,2],2:[6,1,6,0,6],3:[3,1,3,3,2]}.items():
 
 class Harness:
     def __init__(self, tmp_path, verified=True, firmware=0x040700ff, auto_calibration=False,
-                 startup='gps', cache_path=None, baseline_verified=None):
+                 startup='gps', cache_path=None, baseline_verified=None, extra_config='', params=None, log_dir=None):
         self.master, slave = pty.openpty()
         os.set_blocking(self.master, False)
         config = Path(os.environ.get('VNAV_TEST_CONFIG',str(ROOT/'config/navigation.conf'))).read_text()
@@ -38,6 +38,16 @@ class Harness:
             config = config.replace('gps_baseline_reference_verified = true','gps_baseline_reference_verified = false')
         self.cache_path=Path(cache_path) if cache_path is not None else tmp_path/'origin.bin'
         config+='\norigin_cache_file = '+str(self.cache_path)+'\n'
+        self.log_dir=Path(log_dir) if log_dir is not None else tmp_path/'session-logs'
+        if 'log_enabled' in config:  # the session-log keys exist only in the modified proxy; keep the original binary runnable
+            extra_config='log_dir = '+str(self.log_dir)+'\n'+extra_config
+        for line in filter(None,(l.strip() for l in extra_config.splitlines())):  # replace a key if present, else add it
+            key=line.split('=')[0].strip()
+            lines=config.splitlines()
+            if any(l.split('=')[0].strip()==key for l in lines if not l.lstrip().startswith('#')):
+                config='\n'.join(line if (l.split('=')[0].strip()==key and not l.lstrip().startswith('#')) else l for l in lines)+'\n'
+            else:config+=line+'\n'
+        self.params=dict(PARAMS);self.params.update(params or {})
         self.firmware=firmware
         self.path = str(tmp_path/'pose.sock')
         for key, value in [('pose_socket',self.path),('reset_counter_file',str(tmp_path/'reset')),('csv_log',str(tmp_path/'poses.csv')),('alignment_report',str(tmp_path/'alignment.json'))]:
@@ -58,7 +68,11 @@ class Harness:
         self.att_yaw=math.pi/2;self.input_p=(0,0,0);self.input_v=(0,0,0)
         self.fc_p=(10,20,-3)
         self.input_q=(math.cos(math.pi/12),0,0,math.sin(math.pi/12))
-        self.messages=[];self.offset=time.monotonic_ns()-5_000_000_000
+        # messages = REAL navigation ODOMETRY only. Keep-alives (quality -1, never consumed by the EKF) go to
+        # keepalives; all_odometry has both, so "no gap of any kind" can be asserted on what ArduPilot's
+        # 300 ms VisOdom timer actually sees.
+        self.messages=[];self.keepalives=[];self.all_odometry=[];self.send_heartbeat=True
+        self.offset=time.monotonic_ns()-5_000_000_000
         self.last_telemetry=self.last_pose=0;self.corrupt=False;self.age_ns=60_000_000;self.healthy=True
         self.sensor_tick=None;self.produce_pose=True
     def send(self, m):
@@ -66,8 +80,9 @@ class Harness:
         except BlockingIOError: pass
     def telemetry(self):
         now=time.monotonic_ns();boot=(now-self.offset)//1_000_000
-        self.send(mav.MAVLink_heartbeat_message(mav.MAV_TYPE_QUADROTOR,mav.MAV_AUTOPILOT_ARDUPILOTMEGA,
-            mav.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0,0,mav.MAV_STATE_STANDBY,3))
+        if self.send_heartbeat:
+            self.send(mav.MAVLink_heartbeat_message(mav.MAV_TYPE_QUADROTOR,mav.MAV_AUTOPILOT_ARDUPILOTMEGA,
+                mav.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0,0,mav.MAV_STATE_STANDBY,3))
         if self.send_attitude:
             self.send(mav.MAVLink_attitude_quaternion_message(boot,math.cos(self.att_yaw/2),0,0,math.sin(self.att_yaw/2),0,0,0))
         if self.send_position:
@@ -83,7 +98,7 @@ class Harness:
             self.send(mav.MAVLink_timesync_message(time.monotonic_ns()-self.offset,m.ts1))
         elif m.get_type()=='PARAM_REQUEST_READ':
             key=m.param_id.rstrip('\x00')
-            if key in PARAMS:self.send(mav.MAVLink_param_value_message(key.encode(),PARAMS[key],mav.MAV_PARAM_TYPE_REAL32,len(PARAMS),0))
+            if key in self.params:self.send(mav.MAVLink_param_value_message(key.encode(),self.params[key],mav.MAV_PARAM_TYPE_REAL32,len(self.params),0))
         elif m.get_type()=='COMMAND_LONG' and m.command==mav.MAV_CMD_REQUEST_MESSAGE:
             if int(m.param1)==mav.MAVLINK_MSG_ID_AUTOPILOT_VERSION:
                 self.send(mav.MAVLink_autopilot_version_message(0,self.firmware,0,0,0,bytes(8),bytes(8),bytes(8),0,0,0,uid2=self.uid2))
@@ -93,7 +108,9 @@ class Harness:
             self.origin_set_requests.append(m)
             if self.ack_origin and not self.armed and self.fc_origin is None:
                 self.fc_origin=(m.latitude,m.longitude,m.altitude)
-        elif m.get_type()=='ODOMETRY':self.messages.append((time.monotonic(),m))
+        elif m.get_type()=='ODOMETRY':
+            now=time.monotonic();self.all_odometry.append((now,m))
+            (self.keepalives if m.quality==-1 else self.messages).append((now,m))
     def pump(self, seconds, send_pose=True):
         end=time.monotonic()+seconds
         while time.monotonic()<end:
@@ -392,3 +409,132 @@ def test_restart_while_armed_does_not_increment_output_reset_until_new_alignment
         second.wait_for(lambda:len(second.messages)>5)
         assert second.messages[-1][1].reset_counter==(initial+1)%256
     finally:second.close()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# ODOMETRY continuity. ArduPilot (AP_VisualOdom, 4.7.x) reports "PreArm: VisOdom: not healthy" when no ODOMETRY
+# of ANY quality has arrived for 300 ms. The proxy's keep-alive (quality -1, never consumed by the EKF) is what
+# bridges outages of the real data. These tests watch the gap between consecutive ODOMETRY messages as the FC
+# would. The tolerance is 250 ms: 50 ms of margin under ArduPilot's 300 ms for scheduler jitter here.
+# ---------------------------------------------------------------------------------------------------------
+GAP_LIMIT_S = 0.25
+
+def max_gap(stamps):
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    return max(gaps) if gaps else float('inf')
+
+def gap_report(h, since=0.0):
+    stamps = [t for t, _ in h.all_odometry if t >= since]
+    # the silence since the LAST message counts too (otherwise a proxy that stops for good looks perfect)
+    return max_gap(stamps + [time.monotonic()]), len(stamps)
+
+def test_no_odometry_gap_through_every_fault(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.pump(4)
+        h.proc.send_signal(signal.SIGUSR1); h.wait_for(lambda: len(h.messages) > 5)
+        first = h.all_odometry[0][0] if h.all_odometry else None
+        assert first is not None, 'no ODOMETRY at all in the first seconds\n' + (tmp_path / 'proxy.log').read_text()
+        # Everything below is a data outage of the real pose stream. ODOMETRY of SOME kind must keep flowing.
+        h.rc = 1500; h.pump(.4)
+        h.corrupt = True; h.pump(1.0); h.corrupt = False                       # corrupted frames
+        h.age_ns = 600_000_000; h.pump(1.0); h.age_ns = 60_000_000             # data too old to use
+        h.healthy = False; h.pump(1.0); h.healthy = True                       # VINS reports failure
+        h.generation += 1; h.pump(3.5)                                         # VINS reset: multi-second outage
+        h.produce_pose = False; h.pump(2.0); h.produce_pose = True             # tracker/VINS dead entirely
+        h.session += 1; h.counter = 0; h.pump(3.0)                             # new session: re-qualification
+        gap, n = gap_report(h, first)
+        print(f'\nODOMETRY gap test: {n} messages, {len(h.messages)} real, {len(h.keepalives)} keep-alive, max gap {gap*1000:.0f} ms')
+        assert gap < GAP_LIMIT_S, f'ODOMETRY stopped for {gap*1000:.0f} ms (ArduPilot unhealthy at 300 ms)'
+        # Real data and keep-alives are distinguishable, and real data is untouched by the keep-alive:
+        assert all(m.quality == 90 for _, m in h.messages)
+        assert len(h.keepalives) > 20
+    finally: h.close()
+
+def test_keepalive_is_inert_and_correctly_stamped(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.pump(5)
+        assert len(h.keepalives) > 10, (tmp_path / 'proxy.log').read_text()
+        qual_min = h.params['VISO_QUAL_MIN']
+        for t_recv, m in h.keepalives:
+            assert m.quality == -1 and m.quality < qual_min          # below VISO_QUAL_MIN: ArduPilot ignores it
+            assert m.frame_id == mav.MAV_FRAME_LOCAL_FRD and m.child_frame_id == mav.MAV_FRAME_BODY_FRD
+            assert (m.x, m.y, m.z, m.vx, m.vy, m.vz) == (0, 0, 0, 0, 0, 0)
+            assert all(math.isnan(c) for c in m.pose_covariance) and all(math.isnan(c) for c in m.velocity_covariance)
+            # stamped ~ max_measurement_age_s (0.2) + 10 ms in the past: never newer than any real pose
+            age = (t_recv * 1e6 - m.time_usec) / 1e6
+            assert 0.15 < age < 0.30, age
+        assert not h.messages, 'keep-alives must not publish real data before calibration'
+        # Rate: every ~100 ms when nothing else is flowing (starts once heartbeat, firmware and VISO_QUAL_MIN are known)
+        gap, n = gap_report(h)
+        span = h.all_odometry[-1][0] - h.all_odometry[0][0]
+        assert gap < GAP_LIMIT_S and n >= 10 and 7 < (n - 1) / span < 13, (gap, n, span)
+        print(f'\n{n} keep-alives at {(n-1)/span:.1f} Hz, max gap {gap*1000:.0f} ms')
+    finally: h.close()
+
+def test_keepalive_suppressed_while_real_data_flows(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.pump(4); h.proc.send_signal(signal.SIGUSR1); h.wait_for(lambda: len(h.messages) > 5)
+        h.pump(.5)
+        start = time.monotonic(); n_real = len(h.messages); n_ka = len(h.keepalives)
+        h.pump(3)
+        assert len(h.messages) - n_real > 40                       # real poses flowing (~20 Hz)
+        assert len(h.keepalives) - n_ka <= 2, 'keep-alives must not be sent while real ODOMETRY is flowing'
+    finally: h.close()
+
+def test_keepalive_never_sent_when_unsafe(tmp_path):
+    cases = {
+        'disabled in config': dict(extra_config='keepalive_odometry = false'),
+        'negative VISO_QUAL_MIN (quality -1 would reach the EKF)': dict(params={'VISO_QUAL_MIN': -5}),
+        'firmware not audited': dict(firmware=0x040600ff),
+    }
+    for label, kwargs in cases.items():
+        sub = tmp_path / label.split()[0]; sub.mkdir()
+        h = Harness(sub, **kwargs)
+        try:
+            h.pump(4)
+            assert not h.keepalives and not h.messages, (label, len(h.keepalives))
+        finally: h.close()
+
+def test_keepalive_stops_when_autopilot_heartbeat_stops(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.pump(4)
+        assert len(h.keepalives) > 5
+        h.send_heartbeat = False; h.pump(1.8)                      # heartbeat considered stale after 1.5 s
+        mark = len(h.keepalives); h.pump(2.0)
+        assert len(h.keepalives) == mark, 'must not claim vision health to a silent autopilot'
+        h.send_heartbeat = True; h.pump(1.5)
+        assert len(h.keepalives) > mark, 'must resume once the heartbeat returns'
+    finally: h.close()
+
+
+def test_session_logs_are_separate_timestamped_files(tmp_path):
+    import re
+    logs = tmp_path / 'shared-logs'
+    line = re.compile(r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d t\+\d+\.\d{3} (DEBUG|INFO |WARN |ERROR) \S.*$')
+    texts = []
+    for n in range(2):                                   # two process starts of the same app
+        sub = tmp_path / f'run{n}'; sub.mkdir()
+        h = Harness(sub, log_dir=logs)
+        try:
+            h.pump(3.5)
+            assert h.keepalives
+        finally: h.close()
+        files = sorted(logs.glob('*/mavlink_udp_*.log'))
+        assert len(files) == n + 1, files                # one NEW file per start
+        texts.append(files[-1].read_text())
+    days = {f.parent.name for f in logs.glob('*/mavlink_udp_*.log')}
+    assert all(re.fullmatch(r'\d{4}-\d\d-\d\d', d) for d in days)   # organised by date
+    for text in texts:
+        rows = text.splitlines()
+        assert rows and all(line.match(r) for r in rows), [r for r in rows if not line.match(r)][:3]  # timestamp on EVERY line
+        assert 'start app=mavlink_udp' in rows[0]
+        active = [r for r in rows if 'keepalive: active' in r]           # why ODOMETRY is/was flowing is recorded
+        assert active
+        started = float(re.search(r' t\+(\d+\.\d+) ', active[0]).group(1))
+        assert started < 1.5, f'keep-alive only active {started:.2f} s after process start'  # short window after a restart
+        assert any('session: end' in r for r in rows)                    # SIGTERM shutdown is clean and recorded
+    assert texts[0] != texts[1] and len({f.name for f in logs.glob('*/mavlink_udp_*.log')}) == 2

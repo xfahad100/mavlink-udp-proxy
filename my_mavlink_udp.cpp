@@ -4,12 +4,14 @@
 #include "navbridge/startup.hpp"
 #include "navbridge/publication.hpp"
 #include "navbridge/diagnostics.hpp"
+#include "navbridge/session_log.hpp"
+#include "navbridge/uart.hpp"
+#include "navbridge/keepalive.hpp"
 #include <csignal>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <poll.h>
-#include <termios.h>
 using namespace navbridge;
 static volatile sig_atomic_t running = 1, calibration_requested = 0;
 static void signal_handler(int s) {
@@ -18,73 +20,6 @@ static void signal_handler(int s) {
     else
         running = 0;
 }
-class Serial {
-    std::vector<uint8_t> pending;
-    size_t offset = 0;
-    uint64_t pending_since = 0;
-
-  public:
-    int fd = -1;
-    uint64_t errors = 0;
-    Serial(const std::string &device, int baud) {
-        fd = open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0)
-            throw std::runtime_error("cannot open UART " + device);
-        termios t{};
-        if (tcgetattr(fd, &t))
-            throw std::runtime_error("tcgetattr");
-        cfmakeraw(&t);
-        t.c_cflag |= CLOCAL | CREAD;
-        t.c_cflag &= ~CRTSCTS;
-        speed_t speed = baud == 1500000
-                            ? B1500000
-                            : (baud == 921600 ? B921600 : (baud == 115200 ? B115200 : B57600));
-        if (cfsetispeed(&t, speed) || cfsetospeed(&t, speed) || tcsetattr(fd, TCSANOW, &t))
-            throw std::runtime_error("UART settings");
-    }
-    ~Serial() {
-        if (fd >= 0)
-            close(fd);
-    }
-    bool busy() const { return offset < pending.size(); }
-    void send(const mavlink_message_t &m) {
-        if (!busy())
-            pending_since = monotonic_ns();
-        uint8_t b[MAVLINK_MAX_PACKET_LEN];
-        const auto n = mavlink_msg_to_send_buffer(b, &m);
-        if (pending.size() - offset + n > 8192) {
-            ++errors;
-            throw std::runtime_error("UART transmit backlog");
-        }
-        if (offset) {
-            pending.erase(pending.begin(), pending.begin() + offset);
-            offset = 0;
-        }
-        pending.insert(pending.end(), b, b + n);
-        flush();
-    }
-    void flush() {
-        if (busy() && monotonic_ns() - pending_since > 50000000) {
-            ++errors;
-            throw std::runtime_error("UART stalled for 50ms; refusing delayed measurements");
-        }
-        while (busy()) {
-            ssize_t n = write(fd, pending.data() + offset, pending.size() - offset);
-            if (n > 0)
-                offset += size_t(n);
-            else if (n < 0 && errno == EINTR)
-                continue;
-            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                return;
-            else {
-                ++errors;
-                throw std::runtime_error("UART write failure");
-            }
-        }
-        pending.clear();
-        offset = 0;
-    }
-};
 static uint8_t reset_file(const std::string &path, int value = -1) {
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
@@ -127,7 +62,8 @@ int main(int argc, char **argv) {
     Diagnostics diagnostics;
     try {
         const bool check = argc > 1 && std::string(argv[1]) == "--check-config";
-        Config c(argc > 2 ? argv[2] : "config/navigation.conf");
+        const std::string config_path = argc > 2 ? argv[2] : "config/navigation.conf";
+        Config c(config_path);
         Navigation nav;
         Telemetry fc;
         Startup startup;
@@ -169,6 +105,10 @@ int main(int argc, char **argv) {
         nav.limits.tracking_yaw_bound = c.number("gps_alignment_yaw_bound_deg", 10, 5, 15) * pi / 180;
         nav.limits.position_spread = c.number("alignment_position_spread_m", 0.15, 0.01, 0.5);
         nav.limits.max_age_s = c.number("max_measurement_age_s", 0.2, 0.05, 0.25);
+        KeepAlive keepalive;
+        keepalive.enabled = c.boolean("keepalive_odometry", true);
+        keepalive.interval_ns = uint64_t(c.number("keepalive_interval_s", 0.1, 0.02, 0.2) * 1e9);
+        keepalive.stamp_lag_ns = uint64_t((nav.limits.max_age_s + 0.01) * 1e9);
         nav.limits.ready_dwell_s = c.number("readiness_dwell_s", 2, 1, 30);
         nav.limits.max_speed = c.number("max_speed_mps", 15, 0.5, 50);
         nav.limits.max_accel = c.number("max_accel_mps2", 25, 1, 100);
@@ -187,6 +127,7 @@ int main(int argc, char **argv) {
         const auto reset_path = c.text("reset_counter_file", "/tmp/vnav-proxy-reset");
         const auto csv_path = c.text("csv_log", "/tmp/vnav-proxy.csv");
         const auto alignment_path = c.text("alignment_report", "/tmp/vnav-alignment.json");
+        const auto log_options = read_log_options(c);
         if (c.boolean("automatic_switching"))
             throw std::runtime_error(
                 "automatic switching requires a separate validation milestone");
@@ -199,6 +140,19 @@ int main(int argc, char **argv) {
         }
         diagnostics.start(diagnostics_path);
         std::cout << "diagnostics_log=" << diagnostics_path << " enabled=" << diagnostics.enabled() << '\n';
+        // One timestamped file per process start (see session_log.hpp). Never fatal.
+        if (start_session_log("mavlink_udp", log_options))
+            std::cout << "session_log=" << session_log().path() << '\n';
+        else
+            std::cerr << "session log disabled: " << (log_options.enabled ? session_log().last_error() : "log_enabled=false") << '\n';
+        logf(LogLevel::Info, "config",
+             "config=%s uart=%s baud=%d extrinsics_verified=%d baseline_verified=%d latency_verified=%d "
+             "auto_calibration=%d startup_mode=%d expected_viso_delay_ms=%.0f max_measurement_age_s=%.3f "
+             "readiness_dwell_s=%.2f pose_socket=%s keepalive_odometry=%d keepalive_interval_s=%.3f",
+             config_path.c_str(), argc > 1 ? argv[1] : "/dev/ttyAMA0", baud, int(verified),
+             int(baseline_verified), int(latency_verified), int(auto_calibration), int(startup.mode),
+             double(fc.required_params["VISO_DELAY_MS"]), nav.limits.max_age_s, nav.limits.ready_dwell_s,
+             ipc_path.c_str(), int(keepalive.enabled), keepalive.interval_ns * 1e-9);
         Serial serial(argc > 1 ? argv[1] : "/dev/ttyAMA0", baud);
         startup.load_cache();
         ipc = bind_unix(ipc_path);
@@ -220,13 +174,34 @@ int main(int argc, char **argv) {
         uint64_t received = 0, rejected = 0, transmitted = 0, last_status = 0, last_tick = 0,
                  last_params = 0, last_hb = 0, last_pose = 0;
         uint64_t sync_request = 0, calibration_deadline = 0, prev_rx = 0, prev_tx = 0;
+        // Session-log state: transitions are logged once (throttled) instead of every loop.
+        ChangeLog link_log(0.25), nav_log(0.25), publish_log(0.25), reject_log(0.5);
+        std::string publish_state = "no packet yet";
+        bool gap_open = false;
+        uint64_t logged_alignment_losses = 0;
+        // ArduPilot's VisOdom health timer sees ANY ODOMETRY, so gaps are tracked over valid
+        // poses and keep-alives together (last_odom_tx); last_pose stays "last valid pose".
+        uint64_t last_odom_tx = 0, keepalives = 0;
+        ChangeLog keepalive_log(0.5);
+        std::string keepalive_state = keepalive.enabled ? "pending" : "disabled";
+        auto note_odometry_tx = [&](uint64_t at) {
+            const double gap_ms = last_odom_tx ? (at - last_odom_tx) * 1e-6 : 0;
+            if (gap_open || gap_ms >= 150)
+                logf(gap_ms >= 300 ? LogLevel::Error : LogLevel::Warn, "odometry",
+                     "ODOMETRY resumed after %.0f ms without any message%s", gap_ms,
+                     gap_ms >= 300 ? " (>= 300 ms: ArduPilot reports VisOdom not healthy)" : "");
+            gap_open = false;
+            last_odom_tx = at;
+        };
         size_t param_index = 0;
         double last_age = 0;
         std::string rejection = "waiting";
-        std::vector<std::string> keys;
+        // VISO_QUAL_MIN first: the keep-alive needs it, and reading the list in order puts it ~3 s into
+        // startup, which is ~3 s of "PreArm: VisOdom: not healthy" after every proxy restart.
+        std::vector<std::string> keys{"VISO_QUAL_MIN"};
         for (auto &kv : fc.required_params)
-            keys.push_back(kv.first);
-        keys.push_back("VISO_QUAL_MIN");
+            if (kv.first != "VISO_QUAL_MIN")
+                keys.push_back(kv.first);
         keys.push_back("VISO_POS_M_NSE");
         keys.push_back("VISO_VEL_M_NSE");
         keys.push_back("VISO_YAW_M_NSE");
@@ -274,6 +249,7 @@ int main(int argc, char **argv) {
                 calibration_requested = 0;
                 calibration_deadline = now + 30000000000ULL;
                 std::cout << "calibration requested\n";
+                logf(LogLevel::Info, "calibration", "requested by SIGUSR1; waiting up to 30 s for a stationary healthy VINS");
             }
             if (fds[1].revents & POLLIN)
                 for (int batch = 0; batch < 16; ++batch) {
@@ -292,6 +268,8 @@ int main(int argc, char **argv) {
                         ++rejected;
                         rejection = why.empty() ? "kind/size" : why;
                         diagnostics.reject("decode", rejection);
+                        if (reject_log.changed("decode: " + rejection, now))
+                            logf(LogLevel::Warn, "ipc", "VINS packet rejected (decode): %s", rejection.c_str());
                         continue;
                     }
                     diagnostics.input(packet.h, packet.pose);
@@ -300,6 +278,8 @@ int main(int argc, char **argv) {
                         ++rejected;
                         rejection = why;
                         diagnostics.reject("stream_guard", rejection);
+                        if (reject_log.changed("guard: " + rejection, now))
+                            logf(LogLevel::Warn, "ipc", "VINS packet rejected (stream guard): %s", rejection.c_str());
                         nav.ready = false;
                         continue;
                     }
@@ -309,6 +289,7 @@ int main(int argc, char **argv) {
                     if (calibration_deadline && now > calibration_deadline) {
                         calibration_deadline = 0;
                         std::cout << "calibration request expired\n";
+                        logf(LogLevel::Warn, "calibration", "request expired after 30 s without a stationary healthy VINS");
                     }
                     // Collect a provisional transform on the disarmed bench.
                     // Publication below still requires every verification flag.
@@ -333,6 +314,8 @@ int main(int argc, char **argv) {
                             calibration_deadline = 0;
                             if (automatic_start)
                                 std::cout << "automatic calibration started: " << frame_name(nav.frame) << '\n';
+                            logf(LogLevel::Info, "calibration", "%s calibration started frame=%s",
+                                 automatic_start ? "automatic" : "requested", frame_name(nav.frame));
                         }
                     }
                     const bool was_aligned = nav.aligned;
@@ -352,6 +335,15 @@ int main(int argc, char **argv) {
                             nav.reason = "indoor startup waiting for GPS-absence dwell";
                         else if (ref.source1 && !fc.gps_healthy(now))
                             nav.reason = "GPS initialization waiting for valid heading/fix/accuracy";
+                    }
+                    if (nav.aligned && !was_aligned)
+                        logf(LogLevel::Info, "align", "aligned frame=%s yaw_offset_deg=%.2f yaw_std_deg=%.3f session=%llu generation=%u",
+                             frame_name(nav.frame), nav.alignment_yaw * 180 / pi, nav.alignment_std * 180 / pi,
+                             (unsigned long long)packet.h.session, (unsigned)packet.h.generation);
+                    if (nav.alignment_losses != logged_alignment_losses) {
+                        logged_alignment_losses = nav.alignment_losses;
+                        logf(LogLevel::Warn, "align", "alignment lost (total %llu): %s",
+                             (unsigned long long)nav.alignment_losses, nav.last_alignment_loss.c_str());
                     }
                     if (nav.aligned && !was_aligned) {
                         std::ofstream report(alignment_path);
@@ -396,6 +388,7 @@ int main(int argc, char **argv) {
                         last_pose = now;
                         diagnostics.published(now);
                         accepted = true;
+                        note_odometry_tx(now);
                     } else {
                         if (candidate) {
                             nav.ready = false;
@@ -404,6 +397,15 @@ int main(int argc, char **argv) {
                         ++rejected;
                         rejection = nav.reason;
                         diagnostics.reject(candidate ? "publication" : "navigation", rejection);
+                    }
+                    // Why is (or is not) ODOMETRY flowing? Logged on every change, with time.
+                    publish_state = accepted ? std::string("publishing")
+                                             : (candidate ? "blocked: " + blocker : "not ready: " + nav.reason);
+                    if (publish_log.changed(publish_state, now)) {
+                        const auto held = publish_log.take_suppressed();
+                        logf(accepted ? LogLevel::Info : LogLevel::Warn, "publish", "%s quality=%d vins_state=%d%s",
+                             publish_state.c_str(), int(packet.pose.quality), int(packet.pose.state),
+                             held ? (" (" + std::to_string(held) + " rapid changes held back)").c_str() : "");
                     }
                     const auto &raw = packet.pose;
                     csv << now << ',' << packet.h.sensor_ns << ',' << packet.h.capture_ns << ','
@@ -415,6 +417,46 @@ int main(int argc, char **argv) {
                         << yaw(out.q) << ',' << out.v[0] << ',' << out.v[1] << ',' << out.v[2]
                         << ',' << accepted << ',' << nav.reason << '\n';
                 }
+            if (keepalive.enabled) {
+                // Quality -1 ODOMETRY refreshes ArduPilot's 300 ms VisOdom health timer but is
+                // never given to the EKF (see keepalive.hpp). Sent only when nothing else is flowing.
+                const auto why_not = KeepAlive::blocker(fc, now);
+                keepalive_state = why_not.empty() ? "active" : "suspended: " + why_not;
+                if (keepalive_log.changed(keepalive_state, now))
+                    logf(why_not.empty() ? LogLevel::Info : LogLevel::Warn, "keepalive", "%s", keepalive_state.c_str());
+                if (why_not.empty() && keepalive.due(now, last_odom_tx)) {
+                    note_odometry_tx(now);
+                    serial.send(keepalive.pack(fc.sysid, now, nav.mav_reset));
+                    ++keepalives;
+                }
+            }
+            if (last_odom_tx && !gap_open && now - last_odom_tx >= 150000000ULL) {
+                gap_open = true;
+                logf(LogLevel::Warn, "odometry", "no ODOMETRY of any kind for %.0f ms so far; publish state: %s; keepalive: %s",
+                     (now - last_odom_tx) * 1e-6, publish_state.c_str(), keepalive_state.c_str());
+            }
+            {
+                char link[256];
+                std::snprintf(link, sizeof(link),
+                              "heartbeat=%d timesync=%d firmware_ok=%d firmware=0x%x params_ok=%d gps_ok=%d armed=%d rc=%d origin=%d",
+                              int(fc.live(now)), int(fc.clock.ready(now)), int(fc.firmware_ok), fc.firmware_version,
+                              int(fc.params_ok()), int(fc.gps_healthy(now)), int(fc.armed), fc.rc, int(fc.origin.valid()));
+                if (link_log.changed(link, now)) {
+                    std::string detail;
+                    if (!fc.params_ok(&detail))
+                        detail = " params_detail=\"" + detail + "\"";
+                    else
+                        detail.clear();
+                    logf(LogLevel::Info, "fc", "%s%s", link, detail.c_str());
+                }
+                char navstate[400];
+                std::snprintf(navstate, sizeof(navstate),
+                              "aligned=%d collecting=%d ready=%d frame=%s tracking_gps=%d origin_status=\"%s\" reason=\"%s\"",
+                              int(nav.aligned), int(nav.collecting), int(nav.ready), frame_name(nav.frame),
+                              int(nav.tracking_gps), startup.origin_status.c_str(), nav.reason.c_str());
+                if (nav_log.changed(navstate, now))
+                    logf(LogLevel::Info, "nav", "%s", navstate);
+            }
             if (!last_pose || now - last_pose > 250000000ULL)
                 nav.ready = false;
             if (nav.mav_reset != persisted) {
@@ -460,7 +502,8 @@ int main(int argc, char **argv) {
                 std::string parameter_report;
                 fc.params_ok(&parameter_report);
                 diagnostics.status(now, received, transmitted, fc, nav, startup, serial.errors);
-                std::cout << "VNAV rx_hz=" << (received - prev_rx) / dt
+                std::ostringstream status_line;
+                status_line << "VNAV rx_hz=" << (received - prev_rx) / dt
                           << " tx_hz=" << (transmitted - prev_tx) / dt << " rejected=" << rejected
                           << " ipc_lost=" << guard.lost << " age_s=" << last_age
                           << " fc_offset_ms=" << fc.clock.offset_ns / 1e6
@@ -483,9 +526,15 @@ int main(int argc, char **argv) {
                           << " diagnostic_errors=" << diagnostics.errors
                           << " rc=" << fc.rc << " state=" << int(transition.state)
                           << " yaw_offset_deg=" << nav.alignment_yaw * 180 / pi
-                          << " uart_errors=" << serial.errors << " reason=" << nav.reason
+                          << " uart_errors=" << serial.errors
+                          << " uart_dropped_stale=" << serial.dropped_stale
+                          << " uart_dropped_overflow=" << serial.dropped_overflow
+                          << " keepalive_tx=" << keepalives << " keepalive=\"" << keepalive_state << "\""
+                          << " reason=" << nav.reason
                           << " reject=" << rejection << " params_detail=\"" << parameter_report
-                          << "\"" << std::endl;
+                          << "\"";
+                std::cout << status_line.str() << std::endl;
+                log_line(LogLevel::Info, "status", status_line.str());
                 prev_rx = received;
                 prev_tx = transmitted;
             }
@@ -493,10 +542,13 @@ int main(int argc, char **argv) {
         close(ipc);
         unlink(ipc_path.c_str());
         diagnostics.finish("normal shutdown");
+        session_log().stop("normal shutdown (signal or loop exit)");
         return 0;
     } catch (const std::exception &e) {
         diagnostics.finish(e.what());
         std::cerr << "bridge stopped: " << e.what() << '\n';
+        logf(LogLevel::Error, "fatal", "bridge stopped: %s", e.what());
+        session_log().stop(std::string("exception: ") + e.what()); // joins writer: the line is on disk
         if (ipc >= 0) {
             close(ipc);
             unlink(ipc_path.c_str());

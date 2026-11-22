@@ -1,4 +1,4 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-g++ -std=c++14 -O2 -g -Wall -Wextra -Wno-address-of-packed-member -Iinclude -I. my_mavlink_udp.cpp -o mavlink_udp -lm
+g++ -std=c++14 -O2 -g -Wall -Wextra -Wno-address-of-packed-member -Iinclude -I. my_mavlink_udp.cpp -o mavlink_udp -lm -pthread

@@ -1,16 +1,21 @@
 [Unit]
 Description=mavlink udp proxy
-Wants=multi-user.target
-BindsTo=vins-mono.service
+Wants=multi-user.target vins-mono.service
 After=multi-user.target vins-mono.service
+# Never give up restarting: a proxy that stays down is a permanent "PreArm: VisOdom: not healthy".
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple 
+Type=simple
 ExecStart=/home/pi/src/mavlink-udp-proxy/mavlink_udp
 KillSignal=SIGINT
 User=pi
 WorkingDirectory=/home/pi/
-ExecStartPre=/bin/sleep 5
+# The proxy exits on a lost UART or an unusable configuration; come straight back. It has no
+# dependency on the other apps being up (it simply waits for the pose socket), so there is no
+# BindsTo= (which would stop it whenever vins-mono restarts) and no startup sleep.
+Restart=always
+RestartSec=0.5
 
 [Install]
 WantedBy=multi-user.target

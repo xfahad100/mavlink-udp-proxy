@@ -1,2 +1,9 @@
 a.out
 mavlink.zip
+mavlink_udp
+build-tests/
+__pycache__/
+.pytest_cache/
+*.pyc
+state/
+proxy-indoor-backup-*/

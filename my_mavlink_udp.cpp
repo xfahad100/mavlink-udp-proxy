@@ -1,274 +1,506 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <termios.h> // Contains POSIX terminal control definitions
-#include <errno.h> // Error integer and strerror() function
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <math.h>
-#include <sys/wait.h>
+#include "navbridge/config.hpp"
+#include "navbridge/posix.hpp"
+#include "navbridge/telemetry.hpp"
+#include "navbridge/startup.hpp"
+#include "navbridge/publication.hpp"
+#include "navbridge/diagnostics.hpp"
+#include <csignal>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
 #include <poll.h>
-#include <time.h>
-//#include <ros/ros.h>
-//#include <sensor_msgs/Imu.h>
-//#include <geometry_msgs/PoseStamped.h>
-//#include <nav_msgs/Odometry.h>
-#include "mavlink/ardupilotmega/mavlink.h"
-
-#define MY_COMP_ID 191
-#define MY_NUM_PFDS 3
-#define SERVER_PATH "/tmp/chobits_server"
-#define SERVER_PATH2 "/tmp/chobits_server2"
-
-void sig_func(int sig) {
-}
-
-int main(int argc, char *argv[]) {
-    struct pollfd pfds[MY_NUM_PFDS];
-    struct timeval tv;
-    int retval, uart_fd;
-    unsigned int len;
-    unsigned char buf[1024];
-    ssize_t avail;
-    mavlink_status_t status;
-    mavlink_message_t msg;
-    // Create new termios struc, we call it 'tty' for convention
-    struct termios tty;
-    struct sockaddr_un ipc_addr, ipc_addr2;
-    uint8_t mav_sysid = 0;
-    int ipc_fd, ipc_fd2;
-    int64_t time_offset_us = 0;
-    bool no_local_pos = true;
-    int parse_error = 0, packet_rx_drop_count = 0;
-    int64_t tc1_sent = 0;
-    float vins_apm_alt_diff = 0;
-    float latest_vins_alt = 0;
-
-    if (argc > 1)
-        uart_fd = open(argv[1], O_RDWR| O_NOCTTY);
+#include <termios.h>
+using namespace navbridge;
+static volatile sig_atomic_t running = 1, calibration_requested = 0;
+static void signal_handler(int s) {
+    if (s == SIGUSR1)
+        calibration_requested = 1;
     else
-        uart_fd = open("/dev/ttyAMA0", O_RDWR | O_NOCTTY);
-    if (uart_fd < 0) {
-        printf("can not open serial port\n");
-        return 1;
+        running = 0;
+}
+class Serial {
+    std::vector<uint8_t> pending;
+    size_t offset = 0;
+    uint64_t pending_since = 0;
+
+  public:
+    int fd = -1;
+    uint64_t errors = 0;
+    Serial(const std::string &device, int baud) {
+        fd = open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            throw std::runtime_error("cannot open UART " + device);
+        termios t{};
+        if (tcgetattr(fd, &t))
+            throw std::runtime_error("tcgetattr");
+        cfmakeraw(&t);
+        t.c_cflag |= CLOCAL | CREAD;
+        t.c_cflag &= ~CRTSCTS;
+        speed_t speed = baud == 1500000
+                            ? B1500000
+                            : (baud == 921600 ? B921600 : (baud == 115200 ? B115200 : B57600));
+        if (cfsetispeed(&t, speed) || cfsetospeed(&t, speed) || tcsetattr(fd, TCSANOW, &t))
+            throw std::runtime_error("UART settings");
     }
-
-    if(tcgetattr(uart_fd, &tty) != 0) {
-        printf("Error %i from tcgetattr: %s\n", errno, strerror(errno));
-        return 1;
+    ~Serial() {
+        if (fd >= 0)
+            close(fd);
     }
-    tty.c_cflag &= ~PARENB; // Clear parity bit, disabling parity (most common)
-    tty.c_cflag &= ~CSTOPB; // Clear stop field, only one stop bit used in communication (most common)
-    tty.c_cflag &= ~CSIZE; // Clear all bits that set the data size
-    tty.c_cflag |= CS8; // 8 bits per byte (most common)
-    tty.c_cflag &= ~CRTSCTS; // Disable RTS/CTS hardware flow control (most common)
-    tty.c_cflag |= CREAD | CLOCAL; // Turn on READ & ignore ctrl lines (CLOCAL = 1)
-    tty.c_lflag &= ~ICANON;
-    tty.c_lflag &= ~ECHO; // Disable echo
-    tty.c_lflag &= ~ECHOE; // Disable erasure
-    tty.c_lflag &= ~ECHONL; // Disable new-line echo
-    tty.c_lflag &= ~ISIG; // Disable interpretation of INTR, QUIT and SUSP
-    tty.c_iflag &= ~(IXON | IXOFF | IXANY); // Turn off s/w flow ctrl
-    tty.c_iflag &= ~(IGNBRK|BRKINT|PARMRK|ISTRIP|INLCR|IGNCR|ICRNL); // Disable any special handling of received bytes
-    tty.c_oflag &= ~OPOST; // Prevent special interpretation of output bytes (e.g. newline chars)
-    tty.c_oflag &= ~ONLCR; // Prevent conversion of newline to carriage return/line feed
-    tty.c_cc[VTIME] = 10;    // Wait for up to 1s (10 deciseconds), returning as soon as any data is received.
-    tty.c_cc[VMIN] = 0;
-    cfsetispeed(&tty, B1500000);
-    cfsetospeed(&tty, B1500000);
-    // Save tty settings, also checking for error
-    if (tcsetattr(uart_fd, TCSANOW, &tty) != 0) {
-        printf("Error %i from tcsetattr: %s\n", errno, strerror(errno));
-        return 1;
+    bool busy() const { return offset < pending.size(); }
+    void send(const mavlink_message_t &m) {
+        if (!busy())
+            pending_since = monotonic_ns();
+        uint8_t b[MAVLINK_MAX_PACKET_LEN];
+        const auto n = mavlink_msg_to_send_buffer(b, &m);
+        if (pending.size() - offset + n > 8192) {
+            ++errors;
+            throw std::runtime_error("UART transmit backlog");
+        }
+        if (offset) {
+            pending.erase(pending.begin(), pending.begin() + offset);
+            offset = 0;
+        }
+        pending.insert(pending.end(), b, b + n);
+        flush();
     }
-
-    if ((ipc_fd = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) {
-        return 1;
+    void flush() {
+        if (busy() && monotonic_ns() - pending_since > 50000000) {
+            ++errors;
+            throw std::runtime_error("UART stalled for 50ms; refusing delayed measurements");
+        }
+        while (busy()) {
+            ssize_t n = write(fd, pending.data() + offset, pending.size() - offset);
+            if (n > 0)
+                offset += size_t(n);
+            else if (n < 0 && errno == EINTR)
+                continue;
+            else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return;
+            else {
+                ++errors;
+                throw std::runtime_error("UART write failure");
+            }
+        }
+        pending.clear();
+        offset = 0;
     }
-    memset(&ipc_addr, 0, sizeof(ipc_addr));
-    ipc_addr.sun_family = AF_UNIX;
-    strcpy(ipc_addr.sun_path, SERVER_PATH);
-    unlink(SERVER_PATH);
-    if (bind(ipc_fd, (const struct sockaddr *)&ipc_addr, sizeof(ipc_addr)) < 0) {
-        printf("bind local failed\n");
-        return 1;
+};
+static uint8_t reset_file(const std::string &path, int value = -1) {
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        throw std::runtime_error("reset file " + path);
+    uint32_t n = 0;
+    ssize_t got = read(fd, &n, sizeof(n));
+    if (got != 0 && got != sizeof(n)) {
+        close(fd);
+        throw std::runtime_error("corrupt reset file");
     }
-
-    if ((ipc_fd2 = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) {
-        return 1;
+    if (value < 0) {
+        close(fd);
+        return uint8_t(n);
     }
-    memset(&ipc_addr2, 0, sizeof(ipc_addr2));
-    ipc_addr2.sun_family = AF_UNIX;
-    strcpy(ipc_addr2.sun_path, SERVER_PATH2);
-    unlink(SERVER_PATH2);
-    if (bind(ipc_fd2, (const struct sockaddr *)&ipc_addr2, sizeof(ipc_addr2)) < 0) {
-        printf("bind local failed\n");
-        return 1;
+    n = uint32_t(value);
+    if (lseek(fd, 0, SEEK_SET) < 0 || write(fd, &n, sizeof(n)) != sizeof(n) || fsync(fd)) {
+        close(fd);
+        throw std::runtime_error("persist reset");
     }
-
-    pfds[0].fd= uart_fd;
-    pfds[0].events = POLLIN;
-    pfds[1].fd= ipc_fd;
-    pfds[1].events = POLLIN;
-    pfds[2].fd= ipc_fd2;
-    pfds[2].events = POLLIN;
-
-    signal(SIGINT, sig_func);
-
-    printf("hello\n");
-
-    //ros::init(argc, argv, "mavlink_udp");
-    //ros::NodeHandle ros_nh;
-    //ROS_INFO("mavlink_udp ready");
-
-    //ros::Publisher imu_pub = ros_nh.advertise<sensor_msgs::Imu>("/chobits/imu", 100);
-    //ros::Publisher goal_pub = ros_nh.advertise<geometry_msgs::PoseStamped>("/goal", 1);
-    //ros::Publisher odo_pub = ros_nh.advertise<nav_msgs::Odometry>("/chobits/odometry", 10);
-
-    memset(&status, 0, sizeof(status));
-
-    while (true) {
-        retval = poll(pfds, MY_NUM_PFDS, -1);
-        if (retval > 0) {
-            if (pfds[0].revents & POLLIN) {
-                avail = read(uart_fd, buf, 1024);
-                for (int i = 0; i < avail; i++) {
-                    if (mavlink_parse_char(0, buf[i], &msg, &status)) {
-                        if (parse_error != status.parse_error) {
-                            parse_error = status.parse_error;
-                            printf("mavlink parse_error %d\n", parse_error);
+    close(fd);
+    return uint8_t(n);
+}
+static void covariance(const Pose &p, float out[21]) {
+    std::fill(out, out + 21, std::numeric_limits<float>::quiet_NaN());
+    if (std::isnan(p.position_cov[0]) || std::isnan(p.attitude_cov[0]))
+        return;
+    std::fill(out, out + 21, 0);
+    size_t k = 0;
+    for (int i = 0; i < 6; ++i)
+        for (int j = i; j < 6; ++j, ++k) {
+            if (i < 3 && j < 3)
+                out[k] = float(p.position_cov[i * 3 + j]);
+            else if (i >= 3)
+                out[k] = float(p.attitude_cov[(i - 3) * 3 + j - 3]);
+        }
+}
+int main(int argc, char **argv) {
+    int ipc = -1;
+    std::string ipc_path;
+    Diagnostics diagnostics;
+    try {
+        const bool check = argc > 1 && std::string(argv[1]) == "--check-config";
+        Config c(argc > 2 ? argv[2] : "config/navigation.conf");
+        Navigation nav;
+        Telemetry fc;
+        Startup startup;
+        startup.mode = startup_mode(c.text("startup_mode", "auto"));
+        startup.no_gps_wait_ns = uint64_t(c.number("indoor_no_gps_wait_s", 5, 1, 60) * 1e9);
+        startup.indoor_heading = c.number("indoor_initial_yaw_deg", 0, -180, 180) * pi / 180;
+        startup.cache_path = c.text("origin_cache_file", default_origin_cache_path());
+        const auto diagnostics_path = c.text("diagnostics_log",
+            startup.cache_path.substr(0, startup.cache_path.find_last_of('/') + 1) + "proxy-events.jsonl");
+        const bool verified = c.boolean("extrinsics_verified"),
+                   baseline_verified = c.boolean("gps_baseline_reference_verified");
+        const bool latency_verified = c.boolean("latency_verified");
+        const bool auto_calibration = c.boolean("auto_calibration", true);
+        fc.required_params["VISO_DELAY_MS"] = float(c.number("expected_viso_delay_ms", 0, 0, 250));
+        nav.transform.body_from_imu = c.array<4>("body_from_imu", {{1, 0, 0, 0}});
+        double qn = 0;
+        for (double x : nav.transform.body_from_imu)
+            qn += x * x;
+        if (std::abs(qn - 1) > 1e-6)
+            throw std::runtime_error("mount quaternion must be unit");
+        nav.transform.imu_in_body = c.array<3>("imu_in_body_m", {{0, 0, 0}});
+        nav.limits.window_s = c.number("alignment_window_s", 3, 1, 30);
+        nav.limits.min_samples = int(c.number("alignment_min_samples", 40, 10, 500));
+        nav.limits.stationary_speed = c.number("stationary_speed_mps", 0.15, 0.01, 0.5);
+        nav.limits.stationary_rate = c.number("stationary_rate_radps", 0.08, 0.01, 0.3);
+        nav.limits.yaw_std = c.number("alignment_yaw_std_deg", 1, 0.1, 5) * pi / 180;
+        nav.limits.yaw_outlier = c.number("alignment_yaw_outlier_deg", 3, 0.5, 10) * pi / 180;
+        // Accept the old key for deployed configurations; it now bounds heading
+        // disagreement, matching EK3_SRC2_YAW=6, rather than unfused roll/pitch.
+        const double legacy_heading_limit = c.number("handover_attitude_error_deg", 5, 0.5, 15);
+        nav.limits.attitude_error =
+            c.number("handover_yaw_error_deg", legacy_heading_limit, 0.5, 15) * pi / 180;
+        nav.limits.position_error = c.number("handover_position_error_m", 0.5, 0.05, 2);
+        nav.limits.track_gps = c.boolean("gps_alignment_tracking", true);
+        nav.limits.tracking_tau_s = c.number("gps_alignment_tau_s", 5, 1, 30);
+        nav.limits.tracking_position_rate = c.number("gps_alignment_position_rate_mps", 0.05, 0.01, 0.2);
+        nav.limits.tracking_yaw_rate = c.number("gps_alignment_yaw_rate_degps", 0.25, 0.05, 1) * pi / 180;
+        nav.limits.tracking_position_bound = c.number("gps_alignment_position_bound_m", 2, 0.5, 3);
+        nav.limits.tracking_yaw_bound = c.number("gps_alignment_yaw_bound_deg", 10, 5, 15) * pi / 180;
+        nav.limits.position_spread = c.number("alignment_position_spread_m", 0.15, 0.01, 0.5);
+        nav.limits.max_age_s = c.number("max_measurement_age_s", 0.2, 0.05, 0.25);
+        nav.limits.ready_dwell_s = c.number("readiness_dwell_s", 2, 1, 30);
+        nav.limits.max_speed = c.number("max_speed_mps", 15, 0.5, 50);
+        nav.limits.max_accel = c.number("max_accel_mps2", 25, 1, 100);
+        nav.limits.min_quality = int(c.number("min_quality", 50, 1, 100));
+        fc.sysid = uint8_t(c.number("autopilot_sysid", 1, 1, 254));
+        fc.gps_instance = int(c.number("gps_heading_instance", 0, 0, 1));
+        fc.gps_min_fix = int(c.number("gps_min_fix", 3, 3, 6));
+        fc.gps_max_hacc = c.number("gps_max_hacc_m", 1.5, 0.05, 5);
+        fc.gps_max_sacc = c.number("gps_max_sacc_mps", 0.3, 0.01, 1);
+        fc.gps_yaw_offset = c.number("gps_reported_yaw_offset_deg", 0, -180, 180) * pi / 180;
+        fc.max_heading_difference = c.number("gps_ahrs_yaw_error_deg", 5, 1, 15) * pi / 180;
+        const int baud = int(c.number("baud", 1500000, 57600, 1500000));
+        if (baud != 57600 && baud != 115200 && baud != 921600 && baud != 1500000)
+            throw std::runtime_error("unsupported baud");
+        ipc_path = c.text("pose_socket", "/tmp/chobits_server");
+        const auto reset_path = c.text("reset_counter_file", "/tmp/vnav-proxy-reset");
+        const auto csv_path = c.text("csv_log", "/tmp/vnav-proxy.csv");
+        const auto alignment_path = c.text("alignment_report", "/tmp/vnav-alignment.json");
+        if (c.boolean("automatic_switching"))
+            throw std::runtime_error(
+                "automatic switching requires a separate validation milestone");
+        c.finish();
+        if (check) {
+            std::cout << "valid configuration; extrinsics=" << verified
+                      << " baseline=" << baseline_verified << " latency=" << latency_verified
+                      << '\n';
+            return 0;
+        }
+        diagnostics.start(diagnostics_path);
+        std::cout << "diagnostics_log=" << diagnostics_path << " enabled=" << diagnostics.enabled() << '\n';
+        Serial serial(argc > 1 ? argv[1] : "/dev/ttyAMA0", baud);
+        startup.load_cache();
+        ipc = bind_unix(ipc_path);
+        nav.mav_reset = reset_file(reset_path);
+        uint8_t persisted = nav.mav_reset;
+        std::ofstream csv(csv_path, std::ios::app);
+        if (!csv)
+            throw std::runtime_error("measurement log");
+        csv << "host_ns,sensor_ns,capture_ns,session,generation,sequence,quality,"
+               "state,raw_px,raw_py,raw_pz,raw_yaw,raw_vx,raw_vy,raw_vz,nav_px,nav_"
+               "py,nav_pz,nav_yaw,body_vx,body_vy,body_vz,published,reason\n";
+        signal(SIGINT, signal_handler);
+        signal(SIGTERM, signal_handler);
+        signal(SIGUSR1, signal_handler);
+        StreamGuard guard;
+        TransitionMonitor transition;
+        mavlink_status_t parser{};
+        mavlink_message_t message{};
+        uint64_t received = 0, rejected = 0, transmitted = 0, last_status = 0, last_tick = 0,
+                 last_params = 0, last_hb = 0, last_pose = 0;
+        uint64_t sync_request = 0, calibration_deadline = 0, prev_rx = 0, prev_tx = 0;
+        size_t param_index = 0;
+        double last_age = 0;
+        std::string rejection = "waiting";
+        std::vector<std::string> keys;
+        for (auto &kv : fc.required_params)
+            keys.push_back(kv.first);
+        keys.push_back("VISO_QUAL_MIN");
+        keys.push_back("VISO_POS_M_NSE");
+        keys.push_back("VISO_VEL_M_NSE");
+        keys.push_back("VISO_YAW_M_NSE");
+        auto command = [&](uint16_t id, float a, float b) {
+            mavlink_message_t m;
+            mavlink_msg_command_long_pack(fc.sysid, 191, &m, fc.sysid, 1, id, 0, a, b, 0, 0, 0, 0,
+                                          0);
+            serial.send(m);
+        };
+        while (running) {
+            pollfd fds[2] = {{serial.fd, short(POLLIN | (serial.busy() ? POLLOUT : 0)), 0},
+                             {ipc, POLLIN, 0}};
+            if (poll(fds, 2, 20) < 0 && errno != EINTR)
+                throw std::runtime_error("poll");
+            const uint64_t now = monotonic_ns();
+            if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+                throw std::runtime_error("UART disconnected");
+            if (fds[0].revents & POLLOUT)
+                serial.flush();
+            if (fds[0].revents & POLLIN) {
+                uint8_t bytes[4096];
+                ssize_t n = read(serial.fd, bytes, sizeof(bytes));
+                if (n < 0 && errno != EAGAIN && errno != EINTR)
+                    throw std::runtime_error("UART read");
+                for (ssize_t i = 0; i < n; ++i)
+                    if (mavlink_parse_char(MAVLINK_COMM_0, bytes[i], &message, &parser)) {
+                        if (message.sysid == fc.sysid && message.compid == 1 &&
+                            message.msgid == MAVLINK_MSG_ID_TIMESYNC) {
+                            mavlink_timesync_t t;
+                            mavlink_msg_timesync_decode(&message, &t);
+                            if (t.tc1 > 0 && uint64_t(t.ts1) == sync_request)
+                                fc.clock.response(t.ts1, t.tc1, now);
                         }
-                        if (packet_rx_drop_count != status.packet_rx_drop_count) {
-                            packet_rx_drop_count = status.packet_rx_drop_count;
-                            printf("mavlink drop %d\n", packet_rx_drop_count);
-                        }
-                        if (msg.sysid == 255) continue;
-                        //printf("recv msg ID %d, seq %d\n", msg.msgid, msg.seq);
-                        if (msg.msgid == MAVLINK_MSG_ID_HEARTBEAT) {
-                            mavlink_heartbeat_t hb;
-                            mavlink_msg_heartbeat_decode(&msg, &hb);
-                            if (msg.sysid != mav_sysid) {
-                                mav_sysid = msg.sysid;
-                                printf("found MAV %d\n", msg.sysid);
-                            }
-                            if (time_offset_us == 0) {
-                                gettimeofday(&tv, NULL);
-                                tc1_sent = tv.tv_sec*1000000000+tv.tv_usec*1000;
-                                mavlink_msg_timesync_pack(mav_sysid, MY_COMP_ID, &msg, 0, tc1_sent, mav_sysid, 1);
-                                len = mavlink_msg_to_send_buffer(buf, &msg);
-                                write(uart_fd, buf, len);
-
-                                mavlink_msg_system_time_pack(mav_sysid, MY_COMP_ID, &msg, tv.tv_sec*1000000+tv.tv_usec, 0);
-                                len = mavlink_msg_to_send_buffer(buf, &msg);
-                                write(uart_fd, buf, len);
-
-                                mavlink_msg_set_gps_global_origin_pack(mav_sysid, MY_COMP_ID, &msg, mav_sysid, 247749434, 1210443077, 100000, tv.tv_sec*1000000+tv.tv_usec);
-                                len = mavlink_msg_to_send_buffer(buf, &msg);
-                                write(uart_fd, buf, len);
-                            }
-                            if (no_local_pos) {
-                                mavlink_msg_command_long_pack(mav_sysid, MY_COMP_ID, &msg, 0, 0, MAV_CMD_SET_MESSAGE_INTERVAL, 0, MAVLINK_MSG_ID_LOCAL_POSITION_NED, 50000, 0, 0, 0, 0, 0);
-                                len = mavlink_msg_to_send_buffer(buf, &msg);
-                                write(uart_fd, buf, len);
-                            }
-                        } else if (msg.msgid == MAVLINK_MSG_ID_TIMESYNC) {
-                            mavlink_timesync_t ts;
-                            mavlink_msg_timesync_decode(&msg, &ts);
-                            if (ts.ts1 == tc1_sent) {
-                                time_offset_us = (ts.ts1 - ts.tc1)/1000;
-                                printf("time offset %ld\n", time_offset_us);
-                            }
-                        } else if (msg.msgid == MAVLINK_MSG_ID_STATUSTEXT) {
-                            mavlink_statustext_t txt;
-                            mavlink_msg_statustext_decode(&msg, &txt);
-                            printf("fc: %s\n", txt.text);
-                        } else if (msg.msgid == MAVLINK_MSG_ID_LOCAL_POSITION_NED) {
-                            no_local_pos = false;
-                            mavlink_local_position_ned_t local_pos;
-                            mavlink_msg_local_position_ned_decode(&msg, &local_pos);
-                            if (vins_apm_alt_diff == 0) {
-                                vins_apm_alt_diff = latest_vins_alt - ( -local_pos.z );
-                                printf("alt: vins, apm, diff %f %f %f\n", latest_vins_alt, -local_pos.z, vins_apm_alt_diff);
-                            }
-                            /*nav_msgs::Odometry odo;
-                            odo.header.stamp = ros::Time::now();
-                            odo.header.frame_id = "world";
-                            odo.child_frame_id = "world";
-                            odo.pose.pose.position.x = local_pos.x;
-                            odo.pose.pose.position.y = -local_pos.y;
-                            odo.pose.pose.position.z = -local_pos.z + vins_apm_alt_diff;
-                            odo.pose.pose.orientation.x = att_q_x;
-                            odo.pose.pose.orientation.y = -att_q_y;
-                            odo.pose.pose.orientation.z = -att_q_z;
-                            odo.pose.pose.orientation.w = att_q_w;
-                            odo.twist.twist.linear.x = local_pos.vx;
-                            odo.twist.twist.linear.y = -local_pos.vy;
-                            odo.twist.twist.linear.z = -local_pos.vz;
-                            odo.twist.twist.angular.x = xacc;
-                            odo.twist.twist.angular.y = -yacc;
-                            odo.twist.twist.angular.z = -zacc;
-                            odo_pub.publish(odo);*/
+                        fc.consume(message, now);
+                    }
+            }
+            if (fc.clock.jumped) {
+                nav.invalidate("autopilot clock reset; reinitialization required");
+                fc.firmware_ok = false;
+                fc.clock.jumped = false;
+                fc.clear_epoch();
+            }
+            startup.tick(fc, nav, now, [&](const mavlink_message_t &m) { serial.send(m); });
+            if (calibration_requested) {
+                calibration_requested = 0;
+                calibration_deadline = now + 30000000000ULL;
+                std::cout << "calibration requested\n";
+            }
+            if (fds[1].revents & POLLIN)
+                for (int batch = 0; batch < 16; ++batch) {
+                    uint8_t bytes[max_datagram];
+                    ssize_t n = receive_packet(ipc, bytes, sizeof(bytes));
+                    if (n < 0)
+                        break;
+                    ++received;
+                    Packet packet;
+                    bool changed = false;
+                    std::string why;
+                    bool accepted = false;
+                    Pose out;
+                    if (n > ssize_t(sizeof(bytes)) || !decode(bytes, size_t(n), packet, why) ||
+                        packet.h.kind != Kind::Pose) {
+                        ++rejected;
+                        rejection = why.empty() ? "kind/size" : why;
+                        diagnostics.reject("decode", rejection);
+                        continue;
+                    }
+                    diagnostics.input(packet.h, packet.pose);
+                    if (!guard.accept(packet.h, now, uint64_t(nav.limits.max_age_s * 1e9), why,
+                                      changed, !(packet.h.flags & PoseValid))) {
+                        ++rejected;
+                        rejection = why;
+                        diagnostics.reject("stream_guard", rejection);
+                        nav.ready = false;
+                        continue;
+                    }
+                    last_age = (now - std::min(now, packet.h.capture_ns)) * 1e-9;
+                    auto ref = fc.reference(packet.h.capture_ns, now);
+                    ref.indoor_allowed = startup.indoor_requested;
+                    if (calibration_deadline && now > calibration_deadline) {
+                        calibration_deadline = 0;
+                        std::cout << "calibration request expired\n";
+                    }
+                    // Collect a provisional transform on the disarmed bench.
+                    // Publication below still requires every verification flag.
+                    const uint32_t calibration_flags = CameraOK | ImuOK | ClockOK | PoseValid;
+                    const bool healthy_stationary_vins =
+                        (packet.h.flags & calibration_flags) == calibration_flags &&
+                        packet.pose.state == State::Healthy && packet.pose.quality >= nav.limits.min_quality &&
+                        now >= packet.h.capture_ns &&
+                        now - packet.h.capture_ns <= uint64_t(nav.limits.max_age_s * 1e9) &&
+                        norm(packet.pose.v) <= nav.limits.stationary_speed &&
+                        norm(packet.pose.omega) <= nav.limits.stationary_rate;
+                    const bool automatic_start = auto_calibration && !nav.aligned && !nav.collecting;
+                    if ((calibration_deadline || automatic_start) && healthy_stationary_vins) {
+                        bool started = false;
+                        if (startup.indoor_requested && ref.origin_ready && fc.base_ready(now))
+                            started = nav.request_indoor(ref, startup.indoor_heading);
+                        else if (startup.mode != StartupMode::Indoor && ref.valid && ref.disarmed &&
+                            ref.source1 && ref.gps_ready && norm(ref.v) <= nav.limits.stationary_speed &&
+                            norm(ref.omega) <= nav.limits.stationary_rate)
+                            started = nav.request_calibration(ref);
+                        if (started) {
+                            calibration_deadline = 0;
+                            if (automatic_start)
+                                std::cout << "automatic calibration started: " << frame_name(nav.frame) << '\n';
                         }
                     }
-                }
-            }
-            if (pfds[1].revents & POLLIN) {
-                float pose[10];
-                if (recv(ipc_fd, pose, sizeof(pose), 0) > 0) {
-                    latest_vins_alt = pose[3];
-                    float covar[21] = {0};
-                    pose[2]=-pose[2];
-                    pose[3]=-pose[3];
-                    if (mav_sysid != 0) {
-                        gettimeofday(&tv, NULL);
-                        mavlink_msg_att_pos_mocap_pack(mav_sysid, MY_COMP_ID, &msg, tv.tv_sec*1000000+tv.tv_usec, pose, pose[4], -pose[5], -pose[6], covar);
-                        len = mavlink_msg_to_send_buffer(buf, &msg);
-                        write(uart_fd, buf, len);
-                        gettimeofday(&tv, NULL);
-                        mavlink_msg_vision_speed_estimate_pack(mav_sysid, MY_COMP_ID, &msg, tv.tv_sec*1000000+tv.tv_usec, pose[7], -pose[8], -pose[9], covar, 0);
-                        len = mavlink_msg_to_send_buffer(buf, &msg);
-                        write(uart_fd, buf, len);
+                    const bool was_aligned = nav.aligned;
+                    const bool candidate = nav.process(packet.h, packet.pose, now, ref, out);
+                    if (!nav.aligned && !nav.collecting && nav.reason == "calibration required") {
+                        if (!ref.disarmed)
+                            nav.reason = "initialization waiting for disarmed vehicle";
+                        else if (fc.rc < 0 || !fc.rc_ns || now - fc.rc_ns >= 700000000ULL)
+                            nav.reason = "initialization waiting for valid RC7 input";
+                        else if (startup.indoor_requested && !ref.origin_ready)
+                            nav.reason = startup.origin_status;
+                        else if (startup.mode == StartupMode::Indoor && !ref.source2)
+                            nav.reason = "indoor startup waiting for RC7 middle";
+                        else if (startup.mode == StartupMode::Auto && ref.source2 && fc.any_3d_fix(now))
+                            nav.reason = "auto startup sees a 3D fix; select GPS source or explicit indoor mode";
+                        else if (startup.mode != StartupMode::GPS && ref.source2 && !startup.indoor_requested)
+                            nav.reason = "indoor startup waiting for GPS-absence dwell";
+                        else if (ref.source1 && !fc.gps_healthy(now))
+                            nav.reason = "GPS initialization waiting for valid heading/fix/accuracy";
                     }
-                }
-            }
-#if 0
-            if (pfds[2].revents & POLLIN) {
-                float planner_msg[9];
-                if (recv(ipc_fd2, &planner_msg, sizeof(planner_msg), 0) > 0) {
-                    if (planner_msg[3] == 0 && planner_msg[4] == 0 && planner_msg[5] == 0) {
-                        if (demo_stage == 3) {
-                            demo_stage = 100;
-                            gettimeofday(&tv, NULL);
-                            mavlink_msg_set_mode_pack(mav_sysid, MY_COMP_ID, &msg, mav_sysid, 1, 9); //land
-                            len = mavlink_msg_to_send_buffer(buf, &msg);
-                            write(uart_fd, buf, len);
+                    if (nav.aligned && !was_aligned) {
+                        std::ofstream report(alignment_path);
+                        if (!report)
+                            throw std::runtime_error("cannot write alignment report");
+                        report << "{\n  \"session\": " << packet.h.session
+                               << ",\n  \"generation\": " << packet.h.generation
+                               << ",\n  \"frame\": \"" << frame_name(nav.frame) << "\""
+                               << ",\n  \"yaw_offset_rad\": " << nav.alignment_yaw
+                               << ",\n  \"yaw_std_rad\": " << nav.alignment_std
+                               << ",\n  \"nav_from_world_wxyz\": [";
+                        for (int i = 0; i < 4; ++i)
+                            report << (i ? ", " : "") << nav.transform.nav_from_world[i];
+                        report << "],\n  \"translation_ned_m\": [";
+                        for (int i = 0; i < 3; ++i)
+                            report << (i ? ", " : "") << nav.transform.translation[i];
+                        report << "]\n}\n";
+                    }
+                    const bool indoor = nav.frame == AlignmentFrame::Indoor;
+                    const auto blocker = candidate ? publication_blocker(fc, now, indoor, packet.pose.quality,
+                        verified, baseline_verified, latency_verified) : nav.reason;
+                    if (candidate && blocker.empty()) {
+                        float q[4], pcov[21], vcov[21];
+                        for (int i = 0; i < 4; ++i)
+                            q[i] = float(out.q[i]);
+                        covariance(out, pcov);
+                        std::fill(vcov, vcov + 21, std::numeric_limits<float>::quiet_NaN());
+                        mavlink_message_t m;
+                        mavlink_msg_odometry_pack(
+                            fc.sysid, 191, &m, packet.h.capture_ns / 1000, MAV_FRAME_LOCAL_FRD,
+                            MAV_FRAME_BODY_FRD, out.p[0], out.p[1], out.p[2], q, out.v[0], out.v[1],
+                            out.v[2], out.omega[0], out.omega[1], out.omega[2], pcov, vcov,
+                            nav.mav_reset, MAV_ESTIMATOR_TYPE_VIO, packet.pose.quality);
+                        // Persist a new frame epoch before its first packet can
+                        // reach the FC. Invalid/status packets never reach this.
+                        if (nav.mav_reset != persisted) {
+                            reset_file(reset_path, nav.mav_reset);
+                            persisted = nav.mav_reset;
                         }
+                        serial.send(m);
+                        ++transmitted;
+                        last_pose = now;
+                        diagnostics.published(now);
+                        accepted = true;
                     } else {
-                        gettimeofday(&tv, NULL);
-                        mavlink_msg_set_position_target_local_ned_pack(mav_sysid, MY_COMP_ID, &msg, tv.tv_sec*1000+tv.tv_usec*0.001, 0, 0, MAV_FRAME_LOCAL_NED, 0xc00, planner_msg[0], -planner_msg[1], -(planner_msg[2]-vins_apm_alt_diff), planner_msg[3], -planner_msg[4], -planner_msg[5], planner_msg[6], -planner_msg[7], -planner_msg[8], 0, 0);
-                        len = mavlink_msg_to_send_buffer(buf, &msg);
-                        write(uart_fd, buf, len);
+                        if (candidate) {
+                            nav.ready = false;
+                            nav.reason = blocker;
+                        }
+                        ++rejected;
+                        rejection = nav.reason;
+                        diagnostics.reject(candidate ? "publication" : "navigation", rejection);
                     }
+                    const auto &raw = packet.pose;
+                    csv << now << ',' << packet.h.sensor_ns << ',' << packet.h.capture_ns << ','
+                        << packet.h.session << ',' << packet.h.generation << ','
+                        << packet.h.sequence << ',' << int(raw.quality) << ',' << int(raw.state)
+                        << ',' << raw.p[0] << ',' << raw.p[1] << ',' << raw.p[2] << ','
+                        << yaw(raw.q) << ',' << raw.v[0] << ',' << raw.v[1] << ',' << raw.v[2]
+                        << ',' << out.p[0] << ',' << out.p[1] << ',' << out.p[2] << ','
+                        << yaw(out.q) << ',' << out.v[0] << ',' << out.v[1] << ',' << out.v[2]
+                        << ',' << accepted << ',' << nav.reason << '\n';
                 }
+            if (!last_pose || now - last_pose > 250000000ULL)
+                nav.ready = false;
+            if (nav.mav_reset != persisted) {
+                reset_file(reset_path, nav.mav_reset);
+                persisted = nav.mav_reset;
             }
-#endif
-        } else break;
+            if (now - last_hb > 1000000000ULL) {
+                last_hb = now;
+                mavlink_message_t m;
+                mavlink_msg_heartbeat_pack(fc.sysid, 191, &m, MAV_TYPE_ONBOARD_CONTROLLER,
+                                           MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE);
+                serial.send(m);
+            }
+            if (fc.live(now) && now - last_tick > 1000000000ULL) {
+                last_tick = now;
+                sync_request = now;
+                mavlink_message_t m;
+                mavlink_msg_timesync_pack(fc.sysid, 191, &m, 0, int64_t(now), fc.sysid, 1);
+                serial.send(m);
+                command(MAV_CMD_REQUEST_MESSAGE, MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0);
+                command(MAV_CMD_REQUEST_MESSAGE, MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN, 0);
+                const int ids[] = {
+                    MAVLINK_MSG_ID_ATTITUDE_QUATERNION, MAVLINK_MSG_ID_LOCAL_POSITION_NED,
+                    MAVLINK_MSG_ID_RC_CHANNELS,         MAVLINK_MSG_ID_EKF_STATUS_REPORT,
+                    MAVLINK_MSG_ID_GPS_RAW_INT,         MAVLINK_MSG_ID_GPS2_RAW};
+                for (int id : ids)
+                    command(MAV_CMD_SET_MESSAGE_INTERVAL, float(id),
+                            id == MAVLINK_MSG_ID_ATTITUDE_QUATERNION ? 20000 : 50000);
+            }
+            if (fc.live(now) && now - last_params > 100000000ULL) {
+                last_params = now;
+                const auto key = keys[param_index++ % keys.size()];
+                mavlink_message_t m;
+                mavlink_msg_param_request_read_pack(fc.sysid, 191, &m, fc.sysid, 1, key.c_str(),
+                                                    -1);
+                serial.send(m);
+            }
+            transition.update(now * 1e-9, fc.rc, fc.gps_healthy(now), nav.ready);
+            if (now - last_status >= 1000000000ULL) {
+                const double dt = last_status ? (now - last_status) * 1e-9 : 1;
+                last_status = now;
+                csv.flush();
+                std::string parameter_report;
+                fc.params_ok(&parameter_report);
+                diagnostics.status(now, received, transmitted, fc, nav, startup, serial.errors);
+                std::cout << "VNAV rx_hz=" << (received - prev_rx) / dt
+                          << " tx_hz=" << (transmitted - prev_tx) / dt << " rejected=" << rejected
+                          << " ipc_lost=" << guard.lost << " age_s=" << last_age
+                          << " fc_offset_ms=" << fc.clock.offset_ns / 1e6
+                          << " firmware=" << std::hex << fc.firmware_version << std::dec
+                          << " firmware_ok=" << fc.firmware_ok << " params=" << fc.params_ok()
+                          << " mounting=" << verified << " baseline=" << baseline_verified
+                          << " latency_verified=" << latency_verified
+                          << " gps_ok=" << fc.gps_healthy(now) << " gps_fix=" << int(fc.gps.fix)
+                          << " gps_3d_present=" << fc.any_3d_fix(now)
+                          << " gps_yaw_cd=" << fc.gps.yaw_cd << " gps_hacc=" << fc.gps.hacc
+                          << " gps_sacc=" << fc.gps.sacc << " aligned=" << nav.aligned
+                          << " frame=" << frame_name(nav.frame) << " origin=" << fc.origin.valid()
+                          << " cached_origin=" << startup.cached_valid
+                          << " origin_cache_error=\"" << startup.cache_error << "\""
+                          << " collecting=" << nav.collecting << " tracking_gps=" << nav.tracking_gps
+                          << " ready=" << nav.ready
+                          << " mav_reset=" << int(nav.mav_reset)
+                          << " alignment_losses=" << nav.alignment_losses
+                          << " alignment_loss=\"" << nav.last_alignment_loss << "\""
+                          << " diagnostic_errors=" << diagnostics.errors
+                          << " rc=" << fc.rc << " state=" << int(transition.state)
+                          << " yaw_offset_deg=" << nav.alignment_yaw * 180 / pi
+                          << " uart_errors=" << serial.errors << " reason=" << nav.reason
+                          << " reject=" << rejection << " params_detail=\"" << parameter_report
+                          << "\"" << std::endl;
+                prev_rx = received;
+                prev_tx = transmitted;
+            }
+        }
+        close(ipc);
+        unlink(ipc_path.c_str());
+        diagnostics.finish("normal shutdown");
+        return 0;
+    } catch (const std::exception &e) {
+        diagnostics.finish(e.what());
+        std::cerr << "bridge stopped: " << e.what() << '\n';
+        if (ipc >= 0) {
+            close(ipc);
+            unlink(ipc_path.c_str());
+        }
+        return 1;
     }
-
-    close(uart_fd);
-    close(ipc_fd);
-    close(ipc_fd2);
-    unlink(SERVER_PATH);
-    unlink(SERVER_PATH2);
-
-    printf("bye\n");
-
-    return 0;
 }

@@ -1,6 +1,14 @@
 // VNAV v2. Explicit little-endian fields, IEEE754 binary64, CRC32; no ABI
 // structs. Identical vendored copy in the proxy, VINS and OAK repositories. See
 // PROTOCOL.md.
+//
+// Features payload, compatible extension (the version stays 2 and every packet
+// that was valid before is still valid and means the same): a feature with
+// depth == 0 is a LEFT-ONLY corner. It has no right observation (all six
+// `right` values are 0) and no stereo depth. Stats.stereo counts the features
+// that DO carry a right observation. A receiver built before this extension
+// rejects any packet that contains a left-only corner ("feature numeric"), so
+// the tracker and VINS must be updated together.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -61,8 +69,10 @@ struct Imu {
 struct Feature {
     uint32_t id = 0;
     std::array<double, 6> left{}, right{}; // normalized x,y; pixel u,v; normalized dx/dt,dy/dt
-    double depth = 0; // metres; diagnostic, not an extra VINS observation component
+    double depth = 0; // metres; diagnostic, not an extra VINS observation component.
+                      // 0 = left-only corner: no right observation, `right` is all zero
 };
+inline bool has_right(const Feature &f) { return f.depth > 0; }
 struct Features {
     Stats stats;
     std::vector<Feature> points;
@@ -331,22 +341,31 @@ inline bool decode(const uint8_t *b, size_t n, Packet &out, std::string &error) 
         } else if (p.h.kind == Kind::Features) {
             p.features.stats = read_stats(r);
             const uint32_t count = r.u32();
-            if (count > max_features || !valid_stats(p.features.stats))
+            if (count > max_features || !valid_stats(p.features.stats) ||
+                count > p.features.stats.tracked)
                 throw std::runtime_error("features count/stats");
+            uint32_t with_right = 0;
             for (uint32_t i = 0; i < count; ++i) {
                 Feature f;
                 f.id = r.u32();
                 r.floats(f.left);
                 r.floats(f.right);
                 f.depth = r.f64();
-                if (!finite(f.left) || !finite(f.right) || !std::isfinite(f.depth) || f.depth <= 0)
+                if (!finite(f.left) || !finite(f.right) || !std::isfinite(f.depth) || f.depth < 0)
                     throw std::runtime_error("feature numeric");
+                if (has_right(f))
+                    ++with_right;
+                else
+                    // A left-only corner must not carry a stray right observation.
+                    for (double x : f.right)
+                        if (x != 0)
+                            throw std::runtime_error("feature numeric");
                 for (const auto &prev : p.features.points)
                     if (f.id == prev.id)
                         throw std::runtime_error("duplicate feature");
                 p.features.points.push_back(f);
             }
-            if (count != p.features.stats.stereo)
+            if (with_right != p.features.stats.stereo)
                 throw std::runtime_error("stereo count");
         } else if (p.h.kind == Kind::TrackerStatus) {
             p.stats = read_stats(r);

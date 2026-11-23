@@ -36,7 +36,10 @@ def imu(accel=(0,0,9.805), gyro=(0,0,0), **header):
     return envelope(2, struct.pack('<6dQQ', *accel, *gyro, sensor, sensor), **header)
 
 def features(points, stats_kwargs=None, **header):
-    payload = stats(tracked=len(points), stereo=len(points), **(stats_kwargs or {})) + struct.pack('<I', len(points))
+    # A point with depth 0 is a left-only corner (no right observation, right must be all zero).
+    # stats.stereo counts only the points that carry a right observation.
+    with_right = sum(1 for point in points if point[3] > 0)
+    payload = stats(tracked=len(points), stereo=with_right, **(stats_kwargs or {})) + struct.pack('<I', len(points))
     for ident, left, right, depth in points:
         payload += struct.pack('<I13d', ident, *left, *right, depth)
     return envelope(3, payload, **header)

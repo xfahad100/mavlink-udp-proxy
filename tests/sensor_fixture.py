@@ -26,6 +26,9 @@ class SensorFixture:
         self.last_image = None
         self.previous = {}
         self.loss = False
+        # Far scene: every corner is still tracked in the left image but has no stereo depth, so the
+        # tracker sends it left-only (no right observation, depth 0).
+        self.left_only = False
         self.generated_images = []
 
     @property
@@ -94,8 +97,11 @@ class SensorFixture:
                 before = self.previous.get(ident, (left, right))
                 lv = tuple((left[k] - before[0][k]) / dt for k in (0, 1))
                 rv = tuple((right[k] - before[1][k]) / dt for k in (0, 1))
-                points.append((ident, (*left, 320 + 420 * left[0], 200 + 420 * left[1], *lv),
-                               (*right, 320 + 420 * right[0], 200 + 420 * right[1], *rv), depth))
+                if self.left_only:
+                    points.append((ident, (*left, 320 + 420 * left[0], 200 + 420 * left[1], *lv), (0.,) * 6, 0.))
+                else:
+                    points.append((ident, (*left, 320 + 420 * left[0], 200 + 420 * left[1], *lv),
+                                   (*right, 320 + 420 * right[0], 200 + 420 * right[1], *rv), depth))
                 current[ident] = (left, right)
             self.previous = current
             self.sequence['features'] += 1

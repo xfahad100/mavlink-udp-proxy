@@ -107,6 +107,82 @@ def test_real_vins_idle_rotation_loss_and_indoor_recovery(tmp_path):
                 if (work/name).exists():shutil.copy2(work/name,tmp_path/name)
 
 
+def test_real_vins_runs_on_left_only_corners_for_the_grace_period(tmp_path):
+    """Far scene: the tracker still follows every corner but none has a stereo depth.
+
+    VINS must keep publishing through a short spell (shorter than stereo_grace_s = 3 s), must get a
+    fresh allowance once depth is back, and must stop publishing when the spell outlasts the allowance.
+    Needs the native VINS executable (VNAV_VINS_BINARY), like the test above.
+    """
+    binary = os.environ.get('VNAV_VINS_BINARY')
+    if not binary:
+        pytest.skip('Set VNAV_VINS_BINARY to test the native VINS executable')
+    with tempfile.TemporaryDirectory(prefix='vio-far-', dir='/tmp') as directory:
+        work = Path(directory)
+        h = Harness(work, firmware=0x040702ff, startup='auto', auto_calibration=True, baseline_verified=False)
+        paths = {key: str(work / (key + '.sock')) for key in ('imu', 'features', 'tracking')}
+        paths['pose'] = h.path
+        fixtures = Path(__file__).resolve().parent / 'fixtures'
+        text = (fixtures / 'vins-navigation.conf').read_text()
+        for key, value in [('imu_socket',paths['imu']),('feature_socket',paths['features']),
+                           ('tracking_socket',paths['tracking']),('pose_socket',paths['pose'])]:
+            text = '\n'.join(key+' = '+value if line.startswith(key+' =') else line for line in text.splitlines())+'\n'
+        (work/'navigation.conf').write_text(text)
+        yaml = (fixtures/'oak_d.yaml').read_text().replace('output_path: "/home/pi/Documents"', 'output_path: "'+directory+'"')
+        (work/'oak.yaml').write_text(yaml)
+        log = open(tmp_path/'vins.log', 'w')
+        proc = subprocess.Popen([binary, str(work/'oak.yaml'), str(work/'navigation.conf')], stdout=log, stderr=subprocess.STDOUT)
+        fixture = SensorFixture(paths, point_count=int(os.environ.get('VNAV_TEST_STEREO_POINTS', '24')))
+        def produce_sensors():
+            assert proc.poll() is None, 'VINS exited; inspect vins.log'
+            fixture.tick()
+        h.produce_pose=False;h.sensor_tick=produce_sensors
+        h.rc=1500;h.send_gps=False;h.send_attitude=False;h.send_position=False
+        h.fc_origin=(123456789,-987654321,123450)
+        def flowing(seconds, what):
+            for _ in range(round(seconds*10)):
+                h.pump(.1)
+                assert proc.poll() is None
+                assert time.monotonic()-h.messages[-1][0]<.3, what
+                assert h.messages[-1][1].reset_counter==initial, what
+        try:
+            h.wait_for(lambda: len(h.messages)>5, timeout=25)
+            assert proc.poll() is None
+            initial=h.messages[-1][1].reset_counter
+            h.armed=True
+            fixture.motion_start=fixture.elapsed+.2
+            flowing(3, 'stream must be running before the far scene starts')
+            # 1. Two seconds without any stereo depth: inside the allowance, nothing may change.
+            fixture.left_only=True
+            before=len(h.messages)
+            flowing(2, 'left-only corners inside the allowance must not stop ExternalNav publication')
+            assert len(h.messages)-before>2*13
+            assert all(m.quality>=50 for _,m in h.messages[before:])
+            # 2. Depth returns: the allowance is renewed.
+            fixture.left_only=False
+            flowing(2, 'stream must continue when stereo depth returns')
+            fixture.left_only=True
+            flowing(2, 'a second short far scene must be tolerated like the first')
+            # 3. It stays far: publication stops once the allowance (3 s) is used up.
+            h.pump(1.6)
+            stopped=len(h.messages)
+            h.pump(1)
+            assert len(h.messages)==stopped, 'left-only corners beyond stereo_grace_s must stop ExternalNav publication'
+            h.pump(2.5)  # failure_s later VINS resets, exactly as it did before for low stereo
+            events=[e for e in reset_events(tmp_path/'vins.log') if e['actual_reset'] and e['phase']=='before']
+            assert any('pose_health_failure' in e['reason'] and 'low_stereo' in e['snapshot_checks'] for e in events)
+            (tmp_path/'result-left-only.json').write_text(json.dumps(dict(
+                scope='native VINS/proxy with synthetic left-only corners; no hardware flight',
+                messages=len(h.messages), reset_reasons=[e['reason'] for e in events]),indent=2)+'\n')
+        finally:
+            proc.terminate()
+            try:proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+            log.close();fixture.close();h.close()
+            for name in ['proxy.log','poses.csv','proxy-events.jsonl']:
+                if (work/name).exists():shutil.copy2(work/name,tmp_path/name)
+
+
 def test_native_reset_reasons_for_input_faults(tmp_path):
     binary=os.environ.get('VNAV_VINS_BINARY')
     if not binary:

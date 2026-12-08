@@ -13,13 +13,55 @@
 //     a write error throws, so a supervisor restarts the process. "Refused" is
 //     measured from the first EAGAIN to the first write that moves a byte, and
 //     is only judged when a write was actually attempted and refused.
+//
+// Losing the port is no longer fatal either (flight of 8 Dec: the USB adapter vanished for a moment
+// 13.5 s after arming; the proxy exited, the supervisor restarted the whole stack 12 s later in the
+// air, and the EKF had no position for the rest of the flight). Now a lost port is closed and
+// reopened by the same process:
+//   * a write error, or "refused every write for fatal_ns", throws LinkLost (the caller also throws
+//     it for POLLERR/POLLHUP and read errors) and the caller answers with lost();
+//   * while there is no port, send() drops and counts the frame, nothing is queued;
+//   * reopen() tries again every retry_ns. A USB adapter can come back under another name
+//     (ttyUSB0 -> ttyUSB1), so the adapter's /dev/serial/by-id name is looked up once at start and
+//     tried first.
+// Only the first open, at program start, still throws a plain error.
 #include "posix.hpp"
 #include "session_log.hpp"
 #include "telemetry.hpp"
 #include <deque>
+#include <dirent.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <termios.h>
 
 namespace navbridge {
+// The port is gone or unusable. Not fatal: the owner closes it with lost() and keeps calling reopen().
+struct LinkLost : std::runtime_error {
+    explicit LinkLost(const std::string &what) : std::runtime_error(what) {}
+};
+// The /dev/serial/by-id name that currently points at `device`, or "" when there is none (an
+// on-board UART, a test pty, no udev). That name follows the physical adapter across re-plugging.
+inline std::string stable_serial_name(const std::string &device, const std::string &directory = "/dev/serial/by-id") {
+    char target[PATH_MAX];
+    if (!realpath(device.c_str(), target))
+        return {};
+    DIR *d = opendir(directory.c_str());
+    if (!d)
+        return {};
+    std::string found;
+    while (const dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.')
+            continue;
+        const std::string candidate = directory + "/" + e->d_name;
+        char resolved[PATH_MAX];
+        if (realpath(candidate.c_str(), resolved) && std::string(resolved) == target) {
+            found = candidate;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
 class Serial {
     struct Frame {
         std::vector<uint8_t> bytes;
@@ -30,6 +72,36 @@ class Serial {
     uint64_t last_drop_log_ns = 0, unreported_drops = 0;
     uint64_t blocked_since_ns = 0; // first refusal of the current uninterrupted run of refusals; 0 = flowing
     uint64_t last_refusal_ns = 0;  // most recent refusal; a long gap between refusals restarts the run
+    std::string device_;           // as given on the command line; "" for an adopted descriptor
+    int baud_ = 0;
+    uint64_t last_attempt_ns = 0, last_retry_log_ns = 0;
+
+    // Opens and configures `path`. Returns -1 (errno set) instead of throwing.
+    static int open_configured(const std::string &path, int baud) {
+        const int f = open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (f < 0)
+            return -1;
+        termios t{};
+        if (tcgetattr(f, &t)) {
+            const int e = errno;
+            close(f);
+            errno = e;
+            return -1;
+        }
+        cfmakeraw(&t);
+        t.c_cflag |= CLOCAL | CREAD;
+        t.c_cflag &= ~CRTSCTS;
+        speed_t speed = baud == 1500000
+                            ? B1500000
+                            : (baud == 921600 ? B921600 : (baud == 115200 ? B115200 : B57600));
+        if (cfsetispeed(&t, speed) || cfsetospeed(&t, speed) || tcsetattr(f, TCSANOW, &t)) {
+            const int e = errno;
+            close(f);
+            errno = e;
+            return -1;
+        }
+        return f;
+    }
 
     void drop_stale(uint64_t now) {
         for (auto it = frames.begin(); it != frames.end();) {
@@ -55,22 +127,17 @@ class Serial {
     uint64_t stale_ns = 50000000ULL;
     uint64_t fatal_ns = 2000000000ULL;
     size_t max_backlog_bytes = 8192;
+    // Port loss and recovery (see the note at the top of this file).
+    uint64_t disconnects = 0, reconnects = 0, dropped_disconnected = 0;
+    uint64_t lost_ns = 0;                // when the port was lost; 0 while connected
+    uint64_t retry_ns = 50000000ULL;     // time between attempts to reopen
+    std::string stable_name;             // /dev/serial/by-id/... of this adapter, "" if none
 
-    Serial(const std::string &device, int baud) {
-        fd = open(device.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    Serial(const std::string &device, int baud) : device_(device), baud_(baud) {
+        fd = open_configured(device, baud);
         if (fd < 0)
-            throw std::runtime_error("cannot open UART " + device);
-        termios t{};
-        if (tcgetattr(fd, &t))
-            throw std::runtime_error("tcgetattr");
-        cfmakeraw(&t);
-        t.c_cflag |= CLOCAL | CREAD;
-        t.c_cflag &= ~CRTSCTS;
-        speed_t speed = baud == 1500000
-                            ? B1500000
-                            : (baud == 921600 ? B921600 : (baud == 115200 ? B115200 : B57600));
-        if (cfsetispeed(&t, speed) || cfsetospeed(&t, speed) || tcsetattr(fd, TCSANOW, &t))
-            throw std::runtime_error("UART settings");
+            throw std::runtime_error("cannot open UART " + device + " (" + std::strerror(errno) + ")");
+        stable_name = stable_serial_name(device);
     }
     // Test hook: adopt an already-open non-blocking descriptor (pipe/socket). Takes ownership.
     explicit Serial(int adopted_fd) : fd(adopted_fd) {}
@@ -79,6 +146,57 @@ class Serial {
     ~Serial() {
         if (fd >= 0)
             close(fd);
+    }
+    bool connected() const { return fd >= 0; }
+    // Give the port up: close it and forget what was queued (it would be stale when the port is
+    // back). Safe to call when already lost.
+    void lost(uint64_t now, const std::string &why) {
+        if (fd < 0)
+            return;
+        close(fd);
+        fd = -1;
+        frames.clear();
+        head_offset = 0;
+        blocked_since_ns = last_refusal_ns = 0;
+        ++disconnects;
+        ++errors;
+        lost_ns = now ? now : 1;
+        last_attempt_ns = last_retry_log_ns = now;
+        logf(LogLevel::Error, "uart", "port lost: %s (loss %llu); VINS input keeps running, reopening %s every %.0f ms",
+             why.c_str(), (unsigned long long)disconnects,
+             stable_name.empty() ? device_.c_str() : (stable_name + " or " + device_).c_str(), retry_ns * 1e-6);
+    }
+    // Try to get the port back. True on the call that succeeds. Cheap to call on every loop pass.
+    bool reopen(uint64_t now) {
+        if (fd >= 0 || device_.empty() || now - last_attempt_ns < retry_ns)
+            return false;
+        last_attempt_ns = now;
+        std::string opened;
+        for (const std::string &path : {stable_name, device_}) {
+            if (path.empty())
+                continue;
+            const int f = open_configured(path, baud_);
+            if (f >= 0) {
+                fd = f;
+                opened = path;
+                break;
+            }
+        }
+        if (fd < 0) {
+            if (now - last_retry_log_ns >= 2000000000ULL) {
+                last_retry_log_ns = now;
+                logf(LogLevel::Warn, "uart", "port still missing after %.1f s (%s); retrying",
+                     (now - lost_ns) * 1e-9, std::strerror(errno));
+            }
+            return false;
+        }
+        ++reconnects;
+        logf(LogLevel::Warn, "uart", "port reopened as %s after %.3f s without it (%llu frame(s) not sent meanwhile)",
+             opened.c_str(), (now - lost_ns) * 1e-9, (unsigned long long)dropped_disconnected);
+        lost_ns = 0;
+        if (stable_name.empty())
+            stable_name = stable_serial_name(device_);
+        return true;
     }
     bool busy() const { return !frames.empty(); }
     bool partial() const { return head_offset > 0; } // a frame is half on the wire
@@ -91,6 +209,10 @@ class Serial {
         return n - head_offset;
     }
     void send(const mavlink_message_t &m) {
+        if (fd < 0) { // no port: nothing is queued, so nothing old is sent when it returns
+            ++dropped_disconnected;
+            return;
+        }
         uint8_t b[MAVLINK_MAX_PACKET_LEN];
         const auto n = mavlink_msg_to_send_buffer(b, &m);
         if (backlog_bytes() + n > max_backlog_bytes) {
@@ -104,6 +226,8 @@ class Serial {
         flush();
     }
     void flush() {
+        if (fd < 0)
+            return;
         drop_stale(monotonic_ns());
         while (!frames.empty()) {
             auto &f = frames.front();
@@ -123,16 +247,12 @@ class Serial {
                     blocked_since_ns = t; // first refusal, or the last one was too long ago to be the same stall
                 last_refusal_ns = t;
                 if (t - blocked_since_ns > fatal_ns) {
-                    ++errors;
-                    throw std::runtime_error("UART refused every write for " + std::to_string(fatal_ns / 1000000ULL) +
-                                             " ms; link lost");
+                    throw LinkLost("UART refused every write for " + std::to_string(fatal_ns / 1000000ULL) + " ms");
                 }
                 return;
             }
-            else {
-                ++errors;
-                throw std::runtime_error("UART write failure");
-            }
+            else
+                throw LinkLost(std::string("UART write failure (") + std::strerror(errno) + ")");
         }
     }
 };

@@ -1,4 +1,5 @@
-// UART writer: stalls must drop stale frames, never tear a frame, and only a dead link is fatal.
+// UART writer: stalls must drop stale frames, never tear a frame, and a dead link is reported as LinkLost
+// (not fatal: the owner calls lost() and then reopen() until the port is back).
 //
 // The link is a PTY: unlike a pipe (all-or-nothing for writes <= PIPE_BUF) a tty accepts a PARTIAL write
 // when it is nearly full, which is what a real UART does and what makes a half-sent frame possible.
@@ -7,7 +8,9 @@
 #include <csignal>
 #include <iostream>
 #include <set>
+#include <poll.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 using namespace navbridge;
 
 static void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
@@ -204,10 +207,11 @@ int main() {
         bool fatal = false;
         try {
             l.send(2);
-        } catch (const std::runtime_error &e) {
-            fatal = std::string(e.what()).find("link lost") != std::string::npos;
+        } catch (const LinkLost &e) {
+            fatal = std::string(e.what()).find("refused every write") != std::string::npos;
+            l.serial->lost(monotonic_ns(), e.what());
         }
-        assert(fatal && l.serial->errors == 1);
+        assert(fatal && l.serial->errors == 1 && l.serial->disconnects == 1 && !l.serial->connected());
     }
 
     // ---- 5. a stall that RECOVERS is not fatal, however long ago it began ----------
@@ -265,8 +269,9 @@ int main() {
                 sleep_ms(30);
                 l.send(2 + i);
             }
-        } catch (const std::runtime_error &) {
+        } catch (const LinkLost &e) {
             fatal = true;
+            l.serial->lost(monotonic_ns(), e.what());
         }
         assert(fatal && l.serial->errors == 1);
     }
@@ -292,10 +297,121 @@ int main() {
         try {
             for (int i = 0; i < 50; ++i)
                 l.send(float(i));
-        } catch (const std::runtime_error &) {
+        } catch (const LinkLost &e) {
             fatal = true;
+            l.serial->lost(monotonic_ns(), e.what());
         }
         assert(fatal && l.serial->errors > 0);
+        // ---- 9. with no port: frames are counted and dropped, nothing queues, nothing throws ----
+        assert(!l.serial->connected() && !l.serial->busy());
+        for (int i = 0; i < 25; ++i)
+            l.send(float(i));
+        l.serial->flush();
+        assert(l.serial->dropped_disconnected == 25 && !l.serial->busy() && l.serial->backlog_bytes() == 0);
+        l.serial->lost(monotonic_ns(), "again"); // a second report of the same loss changes nothing
+        assert(l.serial->disconnects == 1);
+        assert(!l.serial->reopen(monotonic_ns() + 1000000000ULL)); // an adopted descriptor has no path to reopen
+    }
+
+    // ---- 10. a port that disappears and comes back is reopened by the same object -----------
+    // The "device" is a symlink to a PTY slave, as /dev/ttyUSB0 is a name for whatever adapter is
+    // plugged in. Closing the PTY master is the unplug; a new PTY behind the same name is the re-plug.
+    {
+        char dir_template[] = "/tmp/test_uart_XXXXXX";
+        const std::string dir = mkdtemp(dir_template);
+        const std::string device = dir + "/ttyTEST";
+        auto new_master = [&]() {
+            const int m = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+            assert(m >= 0 && grantpt(m) == 0 && unlockpt(m) == 0);
+            unlink(device.c_str());
+            assert(symlink(ptsname(m), device.c_str()) == 0);
+            return m;
+        };
+        auto frames_seen = [](int master) {
+            mavlink_status_t st{};
+            uint8_t b[4096];
+            int frames = 0;
+            for (int quiet = 0; quiet < 6;) {
+                const ssize_t n = read(master, b, sizeof(b));
+                if (n <= 0) {
+                    ++quiet;
+                    sleep_ms(3);
+                    continue;
+                }
+                quiet = 0;
+                for (ssize_t i = 0; i < n; ++i) {
+                    mavlink_message_t m;
+                    frames += mavlink_parse_char(MAVLINK_COMM_3, b[i], &m, &st);
+                }
+            }
+            return frames;
+        };
+        auto frame = [](float x) {
+            mavlink_message_t m;
+            float q[4] = {1, 0, 0, 0}, cov[21] = {};
+            mavlink_msg_odometry_pack(1, 191, &m, 0, 0, 0, x, 0, 0, q, 0, 0, 0, 0, 0, 0, cov, cov, 0, 0, 0);
+            return m;
+        };
+        int master = new_master();
+        Serial port(device, 115200);
+        assert(port.connected() && port.stable_name.empty()); // a test pty has no /dev/serial/by-id name
+        port.retry_ns = 20000000ULL;
+        for (int i = 0; i < 5; ++i)
+            port.send(frame(float(i)));
+        assert(frames_seen(master) == 5);
+        close(master); // unplug
+        bool lost = false;
+        for (int i = 0; i < 200 && !lost; ++i) { // the owner's loop: poll for hang-up, or a write fails
+            pollfd p{port.fd, POLLIN, 0};
+            poll(&p, 1, 5);
+            try {
+                if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
+                    throw LinkLost("UART disconnected");
+                port.send(frame(100));
+            } catch (const LinkLost &e) {
+                port.lost(monotonic_ns(), e.what());
+                lost = true;
+            }
+        }
+        assert(lost && !port.connected() && port.disconnects == 1 && port.lost_ns != 0);
+        unlink(device.c_str()); // the name is gone while the adapter is away
+        uint64_t t = monotonic_ns();
+        assert(!port.reopen(t + 30000000ULL) && !port.connected());
+        const uint64_t dropped_before = port.dropped_disconnected;
+        port.send(frame(200));
+        assert(port.dropped_disconnected == dropped_before + 1);
+        master = new_master(); // re-plug
+        assert(!port.reopen(t + 31000000ULL)); // not before retry_ns has passed since the last attempt
+        assert(port.reopen(t + 60000000ULL) && port.connected() && port.reconnects == 1 && port.lost_ns == 0);
+        for (int i = 0; i < 7; ++i)
+            port.send(frame(float(300 + i)));
+        assert(frames_seen(master) == 7); // only frames sent after the return arrive: nothing old is replayed
+        assert(!port.reopen(monotonic_ns() + 1000000000ULL)); // already open: nothing to do
+        close(master);
+        unlink(device.c_str());
+        rmdir(dir.c_str());
+    }
+
+    // ---- 11. the adapter's stable name is found through a by-id style directory -------------
+    {
+        char dir_template[] = "/tmp/test_uart_XXXXXX";
+        const std::string dir = mkdtemp(dir_template);
+        const std::string byid = dir + "/by-id";
+        assert(mkdir(byid.c_str(), 0700) == 0);
+        const int a = open((dir + "/ttyA").c_str(), O_CREAT | O_RDWR, 0600), b = open((dir + "/ttyB").c_str(), O_CREAT | O_RDWR, 0600);
+        assert(a >= 0 && b >= 0);
+        close(a);
+        close(b);
+        assert(symlink("../ttyA", (byid + "/usb-Vendor_Adapter_A-if00-port0").c_str()) == 0);
+        assert(symlink("../ttyB", (byid + "/usb-Vendor_Adapter_B-if00-port0").c_str()) == 0);
+        assert(stable_serial_name(dir + "/ttyB", byid) == byid + "/usb-Vendor_Adapter_B-if00-port0");
+        assert(stable_serial_name(dir + "/ttyA", byid) == byid + "/usb-Vendor_Adapter_A-if00-port0");
+        assert(stable_serial_name(dir + "/ttyC", byid).empty());       // no such device
+        assert(stable_serial_name(dir + "/ttyA", dir + "/none").empty()); // no such directory
+        for (const char *f : {"/by-id/usb-Vendor_Adapter_A-if00-port0", "/by-id/usb-Vendor_Adapter_B-if00-port0", "/ttyA", "/ttyB"})
+            unlink((dir + f).c_str());
+        rmdir(byid.c_str());
+        rmdir(dir.c_str());
     }
 
     std::cout << "test_uart: all scenarios passed\n";

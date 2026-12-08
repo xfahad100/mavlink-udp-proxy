@@ -217,20 +217,26 @@ int main(int argc, char **argv) {
             serial.send(m);
         };
         while (running) {
+          // A lost port (LinkLost) is not fatal: it is closed and reopened here while everything
+          // else, above all the alignment and the VINS input, carries on. See uart.hpp.
+          try {
+            if (!serial.connected() && serial.reopen(monotonic_ns()))
+                mavlink_reset_channel_status(MAVLINK_COMM_0); // no half frame from before the loss
+            // poll() ignores a negative descriptor, so the pose input is served without a port too.
             pollfd fds[2] = {{serial.fd, short(POLLIN | (serial.busy() ? POLLOUT : 0)), 0},
                              {ipc, POLLIN, 0}};
             if (poll(fds, 2, 20) < 0 && errno != EINTR)
                 throw std::runtime_error("poll");
             const uint64_t now = monotonic_ns();
             if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
-                throw std::runtime_error("UART disconnected");
+                throw LinkLost("UART disconnected");
             if (fds[0].revents & POLLOUT)
                 serial.flush();
             if (fds[0].revents & POLLIN) {
                 uint8_t bytes[4096];
                 ssize_t n = read(serial.fd, bytes, sizeof(bytes));
                 if (n < 0 && errno != EAGAIN && errno != EINTR)
-                    throw std::runtime_error("UART read");
+                    throw LinkLost(std::string("UART read failure (") + std::strerror(errno) + ")");
                 for (ssize_t i = 0; i < n; ++i)
                     if (mavlink_parse_char(MAVLINK_COMM_0, bytes[i], &message, &parser)) {
                         if (message.sysid == fc.sysid && message.compid == 1 &&
@@ -383,6 +389,10 @@ int main(int argc, char **argv) {
                     // cannot be saved, hold publication (do not exit); keep-alives continue.
                     if (candidate && blocker.empty() && !reset_store.ensure(nav.mav_reset, now))
                         blocker = "reset counter not saved: " + reset_store.error;
+                    // No port: say so (log, CSV, counters) instead of "publishing" into nothing.
+                    // The alignment is untouched; publication resumes with the port.
+                    if (candidate && blocker.empty() && !serial.connected())
+                        blocker = "serial port to the autopilot lost";
                     if (candidate && blocker.empty()) {
                         float q[4], pcov[21], vcov[21];
                         for (int i = 0; i < 4; ++i)
@@ -434,7 +444,8 @@ int main(int argc, char **argv) {
             if (keepalive.enabled) {
                 // Quality -1 ODOMETRY refreshes ArduPilot's 300 ms VisOdom health timer but is
                 // never given to the EKF (see keepalive.hpp). Sent only when nothing else is flowing.
-                const auto why_not = KeepAlive::blocker(fc, now);
+                const auto why_not = serial.connected() ? KeepAlive::blocker(fc, now)
+                                                        : std::string("serial port to the autopilot lost");
                 keepalive_state = why_not.empty() ? "active" : "suspended: " + why_not;
                 if (keepalive_log.changed(keepalive_state, now))
                     logf(why_not.empty() ? LogLevel::Info : LogLevel::Warn, "keepalive", "%s", keepalive_state.c_str());
@@ -564,6 +575,10 @@ int main(int argc, char **argv) {
                           << " uart_errors=" << serial.errors
                           << " uart_dropped_stale=" << serial.dropped_stale
                           << " uart_dropped_overflow=" << serial.dropped_overflow
+                          << " uart_connected=" << int(serial.connected())
+                          << " uart_disconnects=" << serial.disconnects
+                          << " uart_reconnects=" << serial.reconnects
+                          << " uart_dropped_disconnected=" << serial.dropped_disconnected
                           << " keepalive_tx=" << keepalives << " keepalive=\"" << keepalive_state << "\""
                           << " statustext_tx=" << announcer.sent
                           << " reset_counter_saved=" << reset_store.saved(nav.mav_reset)
@@ -576,6 +591,9 @@ int main(int argc, char **argv) {
                 prev_rx = received;
                 prev_tx = transmitted;
             }
+          } catch (const LinkLost &e) {
+            serial.lost(monotonic_ns(), e.what());
+          }
         }
         close(ipc);
         unlink(ipc_path.c_str());

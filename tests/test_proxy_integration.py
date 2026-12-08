@@ -27,9 +27,15 @@ for source, values in {1:[3,1,3,3,2],2:[6,1,6,0,6],3:[3,1,3,3,2]}.items():
 
 class Harness:
     def __init__(self, tmp_path, verified=True, firmware=0x040700ff, auto_calibration=False,
-                 startup='gps', cache_path=None, baseline_verified=None, extra_config='', params=None, log_dir=None):
+                 startup='gps', cache_path=None, baseline_verified=None, extra_config='', params=None, log_dir=None,
+                 device_link=False):
         self.master, slave = pty.openpty()
         os.set_blocking(self.master, False)
+        # device_link: the proxy is given a NAME (a symlink) for the port, as /dev/ttyUSB0 is a name for
+        # whatever adapter is plugged in, so that unplug()/replug() can take the port away and bring it back.
+        self.device=os.ttyname(slave);self.spare_slave=None
+        if device_link:
+            self.device=str(tmp_path/'ttyLINK');os.symlink(os.ttyname(slave),self.device)
         config = Path(os.environ.get('VNAV_TEST_CONFIG',str(ROOT/'config/navigation.conf'))).read_text()
         if verified:config = config.replace('= false', '= true', 3)
         config = config.replace('auto_calibration = true', 'auto_calibration = '+str(auto_calibration).lower())
@@ -54,7 +60,7 @@ class Harness:
             config = '\n'.join(f'{key} = {value}' if line.startswith(key+' =') else line for line in config.splitlines())+'\n'
         config_path=tmp_path/'config';config_path.write_text(config)
         self.log=open(tmp_path/'proxy.log','w')
-        self.proc=subprocess.Popen([os.environ.get('VNAV_PROXY_BINARY',str(ROOT/'mavlink_udp')),os.ttyname(slave),str(config_path)],stdout=self.log,stderr=subprocess.STDOUT)
+        self.proc=subprocess.Popen([os.environ.get('VNAV_PROXY_BINARY',str(ROOT/'mavlink_udp')),self.device,str(config_path)],stdout=self.log,stderr=subprocess.STDOUT)
         os.close(slave)
         self.encoder=mav.MAVLink(None,srcSystem=1,srcComponent=1)
         self.parser=mav.MAVLink(None);self.parser.robust_parsing=True
@@ -77,8 +83,17 @@ class Harness:
         self.last_telemetry=self.last_pose=0;self.corrupt=False;self.age_ns=60_000_000;self.healthy=True
         self.sensor_tick=None;self.produce_pose=True
     def send(self, m):
+        if self.master is None: return   # unplugged: the autopilot's bytes go nowhere
         try: os.write(self.master,m.pack(self.encoder))
         except BlockingIOError: pass
+    def unplug(self):
+        """The serial adapter vanishes: the proxy's descriptor hangs up and its device name disappears."""
+        os.close(self.master);self.master=None;os.unlink(self.device)
+        if self.spare_slave is not None:os.close(self.spare_slave);self.spare_slave=None
+    def replug(self):
+        """The adapter is back under the same name (a new pty behind it)."""
+        self.master,self.spare_slave=pty.openpty();os.set_blocking(self.master,False)
+        os.symlink(os.ttyname(self.spare_slave),self.device)
     def telemetry(self):
         now=time.monotonic_ns();boot=(now-self.offset)//1_000_000
         if self.send_heartbeat:
@@ -129,6 +144,7 @@ class Harness:
                 if self.corrupt:b=b[:-1]+bytes([b[-1]^1])
                 try:self.sock.sendto(b,self.path)
                 except (FileNotFoundError,ConnectionRefusedError):pass
+            if self.master is None:time.sleep(.003);continue
             if select.select([self.master],[],[],.003)[0]:
                 try:data=os.read(self.master,65536)
                 except (BlockingIOError,OSError):data=b''
@@ -139,7 +155,9 @@ class Harness:
         self.proc.terminate()
         try:self.proc.wait(timeout=3)
         except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait()
-        self.log.close();self.sock.close();os.close(self.master)
+        self.log.close();self.sock.close()
+        if self.master is not None:os.close(self.master)
+        if self.spare_slave is not None:os.close(self.spare_slave)
     def wait_for(self, predicate, timeout=15):
         end=time.monotonic()+timeout
         while time.monotonic()<end:
@@ -752,4 +770,52 @@ def test_reset_counter_write_failure_holds_publication_then_recovers(tmp_path):
         h.wait_for(lambda:len(h.messages)>5,timeout=10)
         assert h.messages[-1][1].reset_counter==1
         assert int.from_bytes((tmp_path/'reset').read_bytes(),'little')==1
+    finally:h.close()
+
+
+def _dropout(h, seconds):
+    """Unplug for `seconds`, plug back in, and return how long real ODOMETRY took to resume after that."""
+    h.unplug();h.pump(seconds)          # pump() asserts on every pass that the proxy is still running
+    mark=len(h.messages);h.replug();back=time.monotonic()
+    h.wait_for(lambda:len(h.messages)>mark,timeout=6)
+    return h.messages[mark][0]-back
+
+def test_serial_port_dropout_is_survived_by_the_same_process(tmp_path):
+    """Flight of 8 Dec 2026: the USB serial adapter dropped out 13.5 s after arming, the proxy exited, the whole
+    stack was restarted in the air and position never came back. Now the proxy keeps running, keeps its
+    alignment, reopens the port and carries on, also while armed (when a new alignment would be impossible)."""
+    h=Harness(tmp_path,device_link=True)
+    try:
+        _calibrated(h)
+        assert _publishing(h)
+        pid=h.proc.pid;epoch=h.messages[-1][1].reset_counter
+        h.armed=True;h.pump(1.0)
+        assert _publishing(h),'must be publishing while armed before the dropout'
+        short=_dropout(h,.4)             # shorter than every staleness limit of the autopilot data
+        assert short<.5,f'real ODOMETRY took {short:.2f} s to resume after a 0.4 s dropout'
+        assert _publishing(h)
+        long=_dropout(h,3.0)             # heartbeat, RC and attitude are all stale by the time the port is back
+        assert long<2.0,f'real ODOMETRY took {long:.2f} s to resume after a 3 s dropout'
+        assert _publishing(h)
+        assert h.proc.poll() is None and h.proc.pid==pid,'the proxy must not have been restarted'
+        assert all(m.reset_counter==epoch for _,m in h.messages),'same alignment, same frame epoch: no new reset'
+        text=_session_log_text(h)
+        assert '(loss 2)' in text and '(loss 3)' not in text and 'port reopened as' in text
+        assert 'blocked: serial port to the autopilot lost' in text and 'suspended: serial port to the autopilot lost' in text
+        assert 'bridge stopped' not in text and 'alignment lost' not in text
+        status=[l for l in text.splitlines() if ' VNAV ' in l][-1]
+        assert 'uart_connected=1' in status and 'uart_disconnects=2' in status and 'uart_reconnects=2' in status
+    finally:h.close()
+
+def test_serial_port_that_stays_away_is_retried_without_exiting(tmp_path):
+    h=Harness(tmp_path,device_link=True)
+    try:
+        _calibrated(h)
+        h.unplug();h.pump(5.0)           # five seconds with no port at all: still running, still retrying
+        text=_session_log_text(h)
+        assert 'port lost: UART disconnected' in text and 'port still missing after' in text
+        assert 'bridge stopped' not in text
+        mark=len(h.messages);h.replug()
+        h.wait_for(lambda:len(h.messages)>mark,timeout=6)
+        assert _publishing(h)
     finally:h.close()
